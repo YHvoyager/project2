@@ -29,6 +29,7 @@
 #include "task.h"
 #include "FreeRTOS_main.h"
 #include "RS485.h"
+#include "LCD.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -99,6 +100,10 @@ int main(void)
   MX_SPI2_Init();
   /* USER CODE BEGIN 2 */
   RS485_Init();
+
+  /* ===== 临时：TFT 屏点亮验证 =====
+     验证通过后删掉这一行即可恢复正常启动流程 */
+  LCD_Demo();
 
   /* ↓↓↓ W5500 初始化：你自己在 W5500.c 里实现后在这里调用 ↓↓↓ */
   /* W5500_Init(); */

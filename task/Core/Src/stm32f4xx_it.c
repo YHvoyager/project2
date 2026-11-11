@@ -151,6 +151,10 @@ void UsageFault_Handler(void)
 /**
   * @brief This function handles System service call via SWI instruction.
   */
+/* ★ 不得在此定义 SVC_Handler：FreeRTOS 的 port.c 里 vPortSVCHandler 被
+   FreeRTOSConfig.h 的宏映射成了 SVC_Handler，两边同时定义会报 L6200E 符号重定义。
+   CubeMX 重新生成代码后若此函数又出现，需再次注释掉。 */
+#if 0
 void SVC_Handler(void)
 {
   /* USER CODE BEGIN SVCall_IRQn 0 */
@@ -160,6 +164,7 @@ void SVC_Handler(void)
 
   /* USER CODE END SVCall_IRQn 1 */
 }
+#endif
 
 /**
   * @brief This function handles Debug monitor.
@@ -177,6 +182,8 @@ void DebugMon_Handler(void)
 /**
   * @brief This function handles Pendable request for system service.
   */
+/* ★ 同上：PendSV_Handler 由 FreeRTOS 的 xPortPendSVHandler 宏映射提供，此处不得重复定义。 */
+#if 0
 void PendSV_Handler(void)
 {
   /* USER CODE BEGIN PendSV_IRQn 0 */
@@ -186,6 +193,7 @@ void PendSV_Handler(void)
 
   /* USER CODE END PendSV_IRQn 1 */
 }
+#endif
 
 /**
   * @brief This function handles System tick timer.
