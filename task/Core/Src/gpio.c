@@ -52,19 +52,41 @@ void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOA, D2_Pin|D3_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOE, MAX485_EN_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(MAX485_EN_GPIO_Port, MAX485_EN_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, T_DIN_Pin|D2_Pin|D3_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(W5500_SCS_GPIO_Port, W5500_SCS_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(T_CLK_GPIO_Port, T_CLK_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : K1_Pin K0_Pin */
-  GPIO_InitStruct.Pin = K1_Pin|K0_Pin;
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, W25_CS_Pin|TFT_RESET_Pin|TFT_CS_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOE, T_CS_Pin|W5500_SCS_Pin, GPIO_PIN_SET);
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(TFT_DC_RS_GPIO_Port, TFT_DC_RS_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : K1_Pin K0_Pin T_IRQ_Pin */
+  GPIO_InitStruct.Pin = K1_Pin|K0_Pin|T_IRQ_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : T_DO_Pin */
+  GPIO_InitStruct.Pin = T_DO_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(T_DO_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : T_DIN_Pin */
+  GPIO_InitStruct.Pin = T_DIN_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(T_DIN_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : D2_Pin D3_Pin */
   GPIO_InitStruct.Pin = D2_Pin|D3_Pin;
@@ -73,8 +95,22 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : MAX485_EN_Pin W5500_SCS_Pin */
-  GPIO_InitStruct.Pin = MAX485_EN_Pin|W5500_SCS_Pin;
+  /*Configure GPIO pin : T_CLK_Pin */
+  GPIO_InitStruct.Pin = T_CLK_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(T_CLK_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : W25_CS_Pin TFT_RESET_Pin TFT_DC_RS_Pin TFT_CS_Pin */
+  GPIO_InitStruct.Pin = W25_CS_Pin|TFT_RESET_Pin|TFT_DC_RS_Pin|TFT_CS_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : MAX485_EN_Pin T_CS_Pin W5500_SCS_Pin */
+  GPIO_InitStruct.Pin = MAX485_EN_Pin|T_CS_Pin|W5500_SCS_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;

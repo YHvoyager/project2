@@ -141,7 +141,6 @@ static void cmd_only(uint8_t sn, uint8_t cmd)
 
 void W5500_Init(void)
 {
-    /* 1) SPI2 分频：42MHz / 16 = 2.6MHz（先求稳，通了可改小分频） */
     HAL_SPI_Init(&hspi2);
 
     /* 2) CS 空闲高 */
