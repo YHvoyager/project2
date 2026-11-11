@@ -39,6 +39,9 @@ extern "C" {
 #define LCD_RST_L()  HAL_GPIO_WritePin(TFT_RESET_GPIO_Port,  TFT_RESET_Pin,  GPIO_PIN_RESET)
 
 /* ---------------- 对外接口 ---------------- */
+void     Delay_Init(void);
+void     Delay_Us(uint32_t us);
+void     Delay_Ms(uint32_t ms);
 void     LCD_SetSpeed(uint8_t fast);
 void     LCD_Reset(void);
 uint32_t LCD_ReadID(void);

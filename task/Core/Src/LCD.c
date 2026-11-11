@@ -12,6 +12,29 @@
 #include <stdio.h>
 
 /* ==========================================================================
+ * 零、DWT 延时（不依赖任何中断，绕开 HAL_Delay 的时基依赖）
+ * ========================================================================== */
+
+void Delay_Init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   /* 使能 DWT */
+    DWT->CYCCNT = 0;
+    DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;             /* 启动周期计数器 */
+}
+
+void Delay_Us(uint32_t us)
+{
+    uint32_t start = DWT->CYCCNT;
+    uint32_t ticks = us * (SystemCoreClock / 1000000U);
+    while ((DWT->CYCCNT - start) < ticks) { }
+}
+
+void Delay_Ms(uint32_t ms)
+{
+    while (ms--) { Delay_Us(1000); }
+}
+
+/* ==========================================================================
  * 一、SPI 底层
  * ========================================================================== */
 
@@ -21,8 +44,33 @@
 static uint8_t SPI_RW(uint8_t dat)
 {
     uint8_t rx = 0;
+    /* 用 HAL 而不是手写寄存器：HAL_SPI_TransmitReceive 内部每次都会
+       __HAL_SPI_ENABLE()，而 HAL_SPI_Init() 结尾是 __HAL_SPI_DISABLE()。
+       手写版本若遇到 SPE=0 会永远等不到 RXNE。 */
     HAL_SPI_TransmitReceive(&hspi1, &dat, &rx, 1, 100);
     return rx;
+}
+
+/* 批量发送：一次最多 64 个像素（192 字节），把 46 万次函数调用压到 2400 次 */
+static void SPI_WritePixels(uint8_t r, uint8_t g, uint8_t b, uint32_t px)
+{
+    uint8_t buf[192];
+    uint32_t i;
+    for (i = 0; i < 64U; i++)
+    {
+        buf[i * 3U + 0U] = r;
+        buf[i * 3U + 1U] = g;
+        buf[i * 3U + 2U] = b;
+    }
+    while (px >= 64U)
+    {
+        HAL_SPI_Transmit(&hspi1, buf, 192, 200);
+        px -= 64U;
+    }
+    if (px > 0U)
+    {
+        HAL_SPI_Transmit(&hspi1, buf, (uint16_t)(px * 3U), 200);
+    }
 }
 
 /**
@@ -67,11 +115,11 @@ static void LCD_WR_DATA(uint8_t dat)
 void LCD_Reset(void)
 {
     LCD_RST_H();
-    HAL_Delay(10);
+    Delay_Ms(10);
     LCD_RST_L();
-    HAL_Delay(100);
+    Delay_Ms(100);
     LCD_RST_H();
-    HAL_Delay(50);
+    Delay_Ms(50);
 }
 
 /**
@@ -126,8 +174,6 @@ void LCD_SetWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
   */
 void LCD_Fill(uint16_t color)
 {
-    uint32_t i, n;
-    /* 18bit(RGB666) 拆分：R/G/B 各 1 字节，高位对齐 */
     const uint8_t r = (color >> 8) & 0xF8;
     const uint8_t g = (color >> 3) & 0xFC;
     const uint8_t b = color << 3;
@@ -136,13 +182,7 @@ void LCD_Fill(uint16_t color)
 
     LCD_CS_L();
     LCD_DC_H();
-    n = (uint32_t)LCD_W * LCD_H;
-    for (i = 0; i < n; i++)
-    {
-        SPI_RW(r);
-        SPI_RW(g);
-        SPI_RW(b);
-    }
+    SPI_WritePixels(r, g, b, (uint32_t)LCD_W * LCD_H);
     LCD_CS_H();
 }
 
@@ -183,9 +223,9 @@ void LCD_Init(void)
     LCD_WR_DATA(0x32); LCD_WR_DATA(0x36); LCD_WR_DATA(0x0F);
 
     LCD_WR_REG(0x11);                    /* Sleep Out */
-    HAL_Delay(120);                      /* ★ 必须等 120ms，不能省 */
+    Delay_Ms(120);                      /* ★ 必须等 120ms，不能省 */
     LCD_WR_REG(0x29);                    /* Display ON */
-    HAL_Delay(50);
+    Delay_Ms(50);
 }
 
 /* ==========================================================================
@@ -195,12 +235,26 @@ void LCD_Init(void)
 void LCD_Demo(void)
 {
     uint32_t id;
+    int round;
 
-    printf("\r\n===== TFT Demo (ILI9488) =====\r\n");
+    printf("\r\n[S1] demo start\r\n");
 
+    Delay_Init();
+    printf("[D1] DWT ready\r\n");
+
+    printf("[T] HAL_tick before = %d\r\n", (int)HAL_GetTick());
+    Delay_Ms(100);
+    printf("[T] HAL_tick after  = %d\r\n", (int)HAL_GetTick());
+    printf("[D2] DWT delay 100ms ok\r\n");
+
+    LCD_RST_H();
+    printf("[D3] RST high\r\n");
     LCD_Reset();
+    printf("[D4] LCD_Reset returned\r\n");
+    printf("[S2] reset done\r\n");
     id = LCD_ReadID();
-    printf("LCD ID = 0x%06X\r\n", (unsigned)id);
+    printf("[S3] id read back\r\n");
+    printf("[S4] ID=%06X\r\n", (unsigned)id);
 
     if (id != 0x009488)
     {
@@ -213,28 +267,24 @@ void LCD_Demo(void)
             printf("  -> it is ILI9341, not this module\r\n");
         else
             printf("  -> random value: read clock too fast, or T_DIN/T_DO swapped\r\n");
-        printf("[STOP] halted in infinite loop\r\n");
-        while (1) { }
+        printf("[WARN] ID mismatch, continue anyway to test write path\r\n");
+    }
+    else
+    {
+        printf("[OK] ID correct\r\n");
     }
 
-    printf("[OK] ID correct, initializing\r\n");
+    printf("[S4b] LCD_Init start\r\n");
     LCD_Init();
+    printf("[S4c] LCD_Init done\r\n");
     printf("init done, fill colors...\r\n");
 
-    LCD_Fill(RED);
-    printf("  RED\r\n");
-    HAL_Delay(800);
-
-    LCD_Fill(GREEN);
-    printf("  GREEN\r\n");
-    HAL_Delay(800);
-
-    LCD_Fill(BLUE);
-    printf("  BLUE\r\n");
-    HAL_Delay(800);
-
-    LCD_Fill(WHITE);
-    printf("  WHITE\r\n");
-
+    for (round = 0; round < 3; round++)
+    {
+        printf("[S5] RED\r\n");   LCD_Fill(RED);   Delay_Ms(400);
+        printf("[S6] GREEN\r\n"); LCD_Fill(GREEN); Delay_Ms(400);
+        printf("[S7] BLUE\r\n");  LCD_Fill(BLUE);  Delay_Ms(400);
+        printf("[S8] WHITE\r\n"); LCD_Fill(WHITE); Delay_Ms(400);
+    }
     printf("===== demo done =====\r\n");
 }
