@@ -121,8 +121,6 @@ standard names. */
    故不再映射到 SysTick_Handler，避免符号重复定义。 */
 /* #define xPortSysTickHandler SysTick_Handler */
 
-#define xPortPendSVHandler  PendSV_Handler
-#define vPortSVCHandler     SVC_Handler
 #define INCLUDE_xTaskGetSchedulerState   1
 
 /* 软件定时器相关定义 */

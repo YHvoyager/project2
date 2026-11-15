@@ -57,16 +57,26 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define SMOG_DO_Pin GPIO_PIN_2
+#define SMOG_DO_GPIO_Port GPIOE
 #define K1_Pin GPIO_PIN_3
 #define K1_GPIO_Port GPIOE
 #define K0_Pin GPIO_PIN_4
 #define K0_GPIO_Port GPIOE
 #define T_DO_Pin GPIO_PIN_6
 #define T_DO_GPIO_Port GPIOE
+#define FIRE_DO2_Pin GPIO_PIN_1
+#define FIRE_DO2_GPIO_Port GPIOC
 #define T_DIN_Pin GPIO_PIN_0
 #define T_DIN_GPIO_Port GPIOA
-#define D2_Pin GPIO_PIN_6
-#define D2_GPIO_Port GPIOA
+#define FIRE_AO1_Pin GPIO_PIN_1
+#define FIRE_AO1_GPIO_Port GPIOA
+#define FIRE_AO2_Pin GPIO_PIN_4
+#define FIRE_AO2_GPIO_Port GPIOA
+#define SMOG_AO_Pin GPIO_PIN_5
+#define SMOG_AO_GPIO_Port GPIOA
+#define TFT_MISO_Pin GPIO_PIN_6
+#define TFT_MISO_GPIO_Port GPIOA
 #define D3_Pin GPIO_PIN_7
 #define D3_GPIO_Port GPIOA
 #define T_CLK_Pin GPIO_PIN_4
@@ -81,18 +91,22 @@ void Error_Handler(void);
 #define T_IRQ_GPIO_Port GPIOE
 #define W5500_SCS_Pin GPIO_PIN_13
 #define W5500_SCS_GPIO_Port GPIOE
+#define ESP12F_RST_Pin GPIO_PIN_11
+#define ESP12F_RST_GPIO_Port GPIOB
 #define TFT_RESET_Pin GPIO_PIN_12
 #define TFT_RESET_GPIO_Port GPIOB
 #define TFT_DC_RS_Pin GPIO_PIN_14
 #define TFT_DC_RS_GPIO_Port GPIOB
 #define TFT_CS_Pin GPIO_PIN_15
 #define TFT_CS_GPIO_Port GPIOB
+#define BUZ_Pin GPIO_PIN_12
+#define BUZ_GPIO_Port GPIOD
 #define TFT_SCK_Pin GPIO_PIN_3
 #define TFT_SCK_GPIO_Port GPIOB
-#define TFT_MISO_Pin GPIO_PIN_4
-#define TFT_MISO_GPIO_Port GPIOB
 #define TFT_MOSI_Pin GPIO_PIN_5
 #define TFT_MOSI_GPIO_Port GPIOB
+#define FIRE_DO1_Pin GPIO_PIN_1
+#define FIRE_DO1_GPIO_Port GPIOE
 
 /* USER CODE BEGIN Private defines */
 

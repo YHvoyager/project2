@@ -125,7 +125,7 @@ void task1(void *pvParameters)
 
     while (1)
     {
-        HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_6);
+        HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7);   /* PA6 已改作 SPI1_MISO，改用 D3(PA7) */
         vTaskDelay(2000);
     }
 }
