@@ -6,6 +6,7 @@
 #include "APP/APP_TempHumiPoll.h"
 #include "Modbus.h"
 #include "W5500.H"
+#include "APP/APP_LVGL.h"
 
 /* 启动任务的配置 */
 #define START_TASK_STACK 256
@@ -19,7 +20,7 @@ static void start_task(void *pvParameters);
 #define TASK1_PRIORITY 1
 TaskHandle_t task1_handle;
 StackType_t task1_stack[TASK1_STACK]; // 静态任务的任务栈以数组存储
-StaticTask_t task1_tcb;                    // 静态任务的TCB结构体类型
+StaticTask_t task1_tcb;               // 静态任务的TCB结构体类型
 static void task1(void *pvParameters);
 
 // 静态创建方式,需要手动指定两个特殊任务的资源
@@ -101,8 +102,13 @@ void start_task(void *pvParameters)
     {
         printf("[W5500_Task] task create fail\r\n");
     }
-    
-       task1_handle = xTaskCreateStatic(
+
+    if (APP_LVGL_TaskCreate() == pdPASS)
+        printf("[LVGL] task create success\r\n");
+    else
+        printf("[LVGL] task create fail\r\n");
+
+    task1_handle = xTaskCreateStatic(
         (TaskFunction_t)task1,
         (char *)"task1",
         (configSTACK_DEPTH_TYPE)TASK1_STACK,
@@ -125,7 +131,7 @@ void task1(void *pvParameters)
 
     while (1)
     {
-        HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7);   /* PA6 已改作 SPI1_MISO，改用 D3(PA7) */
+        // HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7); /* PA6 已改作 SPI1_MISO，改用 D3(PA7) */
         vTaskDelay(2000);
     }
 }

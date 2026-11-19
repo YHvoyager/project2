@@ -8,7 +8,7 @@
  * 等 RS485 / Modbus 两层写完、调通，再回来实现任务体。
  * ============================================================ */
 #include "APP/APP_TempHumiPoll.h"
-#include "Modbus.h"
+#include "Communication/Modbus.h"
 #include "stdio.h"
 #include "stdlib.h"
 

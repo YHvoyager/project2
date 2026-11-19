@@ -107,9 +107,9 @@ int main(void)
   /* USER CODE BEGIN 2 */
   RS485_Init();
 
-  /* ===== 临时：TFT 屏点亮验证 =====
-     验证通过后删掉这一行即可恢复正常启动流程 */
-  LCD_Demo();
+  Delay_Init(); /* ★ 必须在 LCD_Init 之前，否则 DWT 没使能 → Delay_Us 死循环 */
+  LCD_Init();   /* 只初始化屏，不刷色 */
+  printf("[LCD] init done\r\n");
 
   /* ↓↓↓ W5500 初始化：你自己在 W5500.c 里实现后在这里调用 ↓↓↓ */
   /* W5500_Init(); */

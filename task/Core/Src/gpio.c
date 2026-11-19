@@ -59,7 +59,7 @@ void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(T_CLK_GPIO_Port, T_CLK_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, W25_CS_Pin|TFT_RESET_Pin|TFT_CS_Pin, GPIO_PIN_SET);
+  HAL_GPIO_WritePin(GPIOB, W25_CS_Pin|ESP12F_RST_Pin|TFT_RESET_Pin|TFT_CS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(MAX485_EN_GPIO_Port, MAX485_EN_Pin, GPIO_PIN_RESET);
@@ -68,7 +68,7 @@ void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOE, T_CS_Pin|W5500_SCS_Pin, GPIO_PIN_SET);
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, ESP12F_RST_Pin|TFT_DC_RS_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(TFT_DC_RS_GPIO_Port, TFT_DC_RS_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(BUZ_GPIO_Port, BUZ_Pin, GPIO_PIN_RESET);
