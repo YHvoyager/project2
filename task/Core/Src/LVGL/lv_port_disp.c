@@ -1,7 +1,7 @@
 #include "lvgl.h"          /* LVGL 类型：lv_display_t / lv_area_t / flush 相关 */
-#include "LCD.h"           /* LCD 宏与函数：LCD_CS_L / LCD_DC_H / LCD_SetWindow */
+#include "LVGL/LCD.h"      /* LCD 宏与函数：LCD_CS_L / LCD_DC_H / LCD_SetWindow */
 #include "spi.h"           /* 声明 hspi1：extern SPI_HandleTypeDef hspi1 */
-#include "lv_port_disp.h"
+#include "LVGL/lv_port_disp.h"
 
 /* CCM 起始地址，直接当指针用，不占 SRAM 的 ZI */
 #define CCM_BASE ((uint8_t *)0x10000000U)

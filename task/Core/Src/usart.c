@@ -22,6 +22,7 @@
 
 /* USER CODE BEGIN 0 */
 #include "stdio.h"
+#include "Communication/LOG.h"
 /* USER CODE END 0 */
 
 UART_HandleTypeDef huart1;
@@ -422,6 +423,7 @@ int fputc(int ch, FILE *f)
   /* 用阻塞发送：printf 是逐字符调 fputc 的，
      若每个字节都启动一次 DMA，上一次还没发完就再次调用会返回 HAL_BUSY，字符直接丢掉 */
   HAL_UART_Transmit(&huart1, &c, 1, 0xFFFF);
+  LOG_Put(&c, 1);
   return ch;
 }
 /* USER CODE END 1 */

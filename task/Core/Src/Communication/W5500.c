@@ -7,7 +7,7 @@
  *   3. 命令码和状态值用不同宏前缀（W5500_CMD_* / SOCK_*）。曾经同名覆盖，
  *      LISTEN 实际下发非法命令 0x14，芯片静默丢弃，查了两小时。
  */
-#include "W5500.h"
+#include "Communication/W5500.h"
 #include "spi.h"
 #include <stdio.h>
 #include <string.h>
@@ -39,7 +39,7 @@ static void W5500_DISABLE(void) { HAL_GPIO_WritePin(W5500_CS_PORT, W5500_CS_PIN,
 // @简介：写入 3 字节帧头
 // @param addr 地址
 // @param bsb 是否为大端
-// @param rwb 是否为读写
+// @param rwb 是否为读写 0:读 1:写
 // @param om 操作模式
 //
 static void frame_start(uint16_t addr, uint8_t bsb, uint8_t rwb, uint8_t om)
@@ -62,7 +62,7 @@ uint8_t W5500_ReadReg8(uint16_t addr, uint8_t bsb)
     s_tx[3] = 0xFF;
 
     W5500_ENABLE();
-    HAL_SPI_TransmitReceive(&hspi2, s_tx, s_rx, 4, 10);
+    HAL_SPI_TransmitReceive(&hspi2, s_tx, s_rx, 4, 10);  // 发送 4 字节，接收 4 字节
     W5500_DISABLE();
 
     return s_rx[3];
@@ -108,7 +108,7 @@ void W5500_ReadBurst(uint16_t addr, uint8_t bsb, uint8_t *buf, uint16_t len)
 //
 // @简介：写入变长寄存器
 // @param addr 寄存器地址
-// @param bsb 是否为大端
+// @param bsb  Block Select Bits （块选择位）
 // @param buf 要写入的缓冲区
 // @param len 写入长度
 //
@@ -133,8 +133,8 @@ void W5500_WriteBurst(uint16_t addr, uint8_t bsb, const uint8_t *buf, uint16_t l
 //
 static uint16_t read16(uint16_t addr, uint8_t bsb)
 {
-    uint8_t hi = W5500_ReadReg8(addr, bsb);
-    uint8_t lo = W5500_ReadReg8((uint16_t)(addr + 1), bsb);
+    uint8_t hi = W5500_ReadReg8(addr, bsb);    // 高字节
+    uint8_t lo = W5500_ReadReg8((uint16_t)(addr + 1), bsb);    // 低字节
     return (uint16_t)((hi << 8) | lo);
 }
 
@@ -206,7 +206,7 @@ void W5500_Init(void)
 
     /* 3) 软件复位：W5500 的 socket 状态不随 MCU 复位清除，必须让它自己复位一次。
           复位会清掉 IP/MAC，所以 SetNetInfo 必须放在这之后。 */
-    W5500_WriteReg8(W5500_REG_MR, W5500_BSB_COMMON, 0x80);
+    W5500_WriteReg8(W5500_REG_MR, W5500_BSB_COMMON, 0x80);  // 软件复位
     vTaskDelay(pdMS_TO_TICKS(50));
 }
 
@@ -282,27 +282,58 @@ BaseType_t W5500_TaskCreate(void)
 }
 
 /* 把收到的数据原样回发，验证 RX/TX 通路 */
-static void echo_once(uint8_t sn)
+/* static void echo_once(uint8_t sn)
 {
-    uint8_t  bsb = W5500_BSB_SREG(sn);
-    uint16_t len = read16(Sn_RX_RSR, bsb);
+    uint8_t  bsb = W5500_BSB_SREG(sn);  //接收发送缓存写指针
+    uint16_t len = read16(Sn_RX_RSR, bsb); // 接收缓存剩余空间
     if (len == 0) return;
-    if (len > W5500_IO_MAX) len = W5500_IO_MAX;
+    if (len > W5500_IO_MAX) len = W5500_IO_MAX;  // 接收缓存剩余空间不能超过最大接收缓存大小
 
-    uint16_t rd = read16(Sn_RX_RD, bsb);
-    W5500_ReadBurst(rd, W5500_BSB_RXBUF(sn), io_buf, len);
+    uint16_t rd = read16(Sn_RX_RD, bsb);  // 接收缓存读地址
+    W5500_ReadBurst(rd, W5500_BSB_RXBUF(sn), io_buf, len); // 读取接收缓存数据
 
-    write16(Sn_RX_RD, bsb, (uint16_t)(rd + len));
-    cmd_only(sn, W5500_CMD_RECV);                          /* 告诉芯片这段读完了 */
+    write16(Sn_RX_RD, bsb, (uint16_t)(rd + len)); // 更新接收缓存读指针
+    cmd_only(sn, W5500_CMD_RECV);                     // 告诉芯片这段读完了 
 
-    if (read16(Sn_TX_FSR, bsb) < len) return;              /* 发送缓存不够就丢弃 */
-
-    uint16_t wr = read16(Sn_TX_WR, bsb);
-    W5500_WriteBurst(wr, W5500_BSB_TXBUF(sn), io_buf, len);
-    write16(Sn_TX_WR, bsb, (uint16_t)(wr + len));
-    cmd_only(sn, W5500_CMD_SEND);
+    W5500_Send(sn, io_buf, len); // 发送数据
 
     printf("[NET] echo %u bytes\r\n", len);
+} */
+
+//
+// @简介：发送数据
+// @param sn socket 号
+// @param buf 数据指针
+// @param len 数据长度
+// @return 实际发送的字节数
+uint16_t W5500_Send(uint8_t sn, const uint8_t *buf, uint16_t len)
+{
+    uint8_t  bsb = W5500_BSB_SREG(sn);
+    uint16_t wr, free;  //wr 发送缓存写地址 free 发送缓存剩余空间
+
+    /* TODO 1: 状态不是 SOCK_ESTABLISHED 直接 return 0 */
+    if (W5500_ReadReg8(Sn_SR, bsb) != SOCK_ESTABLISHED) return 0;
+
+    /* TODO 2: free = read16(Sn_TX_FSR, bsb);
+               缓冲不够时怎么办？——本课先"能发多少发多少"，
+               len > free 就截到 free；free == 0 返回 0 */
+    free = read16(Sn_TX_FSR, bsb);
+    if (free == 0) return 0;
+    if (len > free) len = free;
+
+    /* TODO 3: wr = read16(Sn_TX_WR, bsb);
+               注意写地址 = wr & (2048 - 1)，不是 wr 本身 */
+    wr = read16(Sn_TX_WR, bsb); //接收发送缓存写指针
+    wr = wr & (2048 - 1); // 发送缓存写地址
+
+    /* TODO 4: W5500_WriteBurst(写地址, W5500_BSB_TXBUF(sn), buf, len) */
+    W5500_WriteBurst(wr, W5500_BSB_TXBUF(sn), buf, len);
+
+    /* TODO 5: write16(Sn_TX_WR, bsb, wr + len)，再 cmd_only(sn, W5500_CMD_SEND) */
+    write16(Sn_TX_WR, bsb, (uint16_t)(wr + len)); // 更新发送缓存写指针
+    cmd_only(sn, W5500_CMD_SEND); // 发送数据
+
+    return len;
 }
 
 static void W5500_Task(void *pv)
@@ -319,7 +350,9 @@ static void W5500_Task(void *pv)
         switch (W5500_ReadReg8(Sn_SR, bsb))
         {
         case SOCK_ESTABLISHED:
-            echo_once(sn);
+            // echo_once(sn);
+            // 发送数据 
+            // W5500_Send(sn, (uint8_t *)"HB 00012345 V1\r\n", sizeof("HB 00012345 V1\r\n") - 1);
             break;
 
         case SOCK_CLOSE_WAIT:                     /* 对端断开，本端跟着关 */

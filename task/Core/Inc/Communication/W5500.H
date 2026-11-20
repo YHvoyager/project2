@@ -69,4 +69,7 @@ void     W5500_WriteBurst(uint16_t addr, uint8_t bsb, const uint8_t *buf, uint16
 uint8_t  W5500_TcpOpen(uint8_t sn, uint16_t port);
 BaseType_t W5500_TaskCreate(void);
 
+// 返回实际写进发送缓冲的字节数；0 = 没发出去（未连接/缓冲不足）
+uint16_t W5500_Send(uint8_t sn, const uint8_t *buf, uint16_t len);
+
 #endif

@@ -30,8 +30,8 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "FreeRTOS_main.h"
-#include "RS485.h"
-#include "LCD.h"
+#include "Communication/RS485.h"
+#include "LVGL/LCD.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/

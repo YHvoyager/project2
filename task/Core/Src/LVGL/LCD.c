@@ -26,7 +26,7 @@
   ******************************************************************************
   */
 
-#include "LCD.h"
+#include "LVGL/LCD.h"
 #include "spi.h"
 #include <stdio.h>
 

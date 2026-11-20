@@ -2,7 +2,7 @@
 #define __XPT2046_H__
 
 #include "main.h"
-#include "LCD.h"
+#include "LVGL/LCD.h"
 /* 注意：本文件不引用 lv_port_indev.h。
    依赖方向是 lv_port_indev.c → xpt2046.h，底层驱动不该知道 LVGL 的存在。 */
 

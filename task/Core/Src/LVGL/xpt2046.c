@@ -1,4 +1,4 @@
-#include "xpt2046.h"
+#include "LVGL/xpt2046.h"
 
 /* ---- 校准常数：先用这组，烧录后按实测微调 ---- */
 #define X_RAW_MIN 2000  /* 屏幕最右边读到的值 */

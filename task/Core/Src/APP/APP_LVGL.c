@@ -1,6 +1,6 @@
-#include "APP_LVGL.h"
-#include "lv_port_indev.h" 
-#include "setup_ui.h"        /* AnyUI 导出的界面入口 setup_ui() */
+#include "APP/APP_LVGL.h"
+#include "LVGL/lv_port_indev.h" 
+#include "UI/setup_ui.h"        /* AnyUI 导出的界面入口 setup_ui() */
 
 #define LVGL_TASK_STACK 1536 /* 单位 word，= 6KB 栈 */
 #define LVGL_TASK_PRIORITY 2 /* 低于温湿度/W5500 的 3，采集优先 */

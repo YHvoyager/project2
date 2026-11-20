@@ -4,8 +4,8 @@
 #include "task.h"
 #include "usart.h"
 #include "APP/APP_TempHumiPoll.h"
-#include "Modbus.h"
-#include "W5500.H"
+#include "Communication/Modbus.h"
+#include "Communication/W5500.h"
 #include "APP/APP_LVGL.h"
 
 /* 启动任务的配置 */

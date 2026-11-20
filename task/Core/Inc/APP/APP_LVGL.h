@@ -5,7 +5,7 @@
 #include "task.h"
 #include <stdio.h>
 #include "lvgl.h"
-#include "lv_port_disp.h"
+#include "LVGL/lv_port_disp.h"
 
 uint8_t APP_LVGL_TaskCreate(void);  
 

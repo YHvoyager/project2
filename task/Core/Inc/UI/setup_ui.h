@@ -13,9 +13,9 @@
 #define LVGL_TARGET_VERSION "9.2.2"
 
 #include "lvgl.h"
-#include "custom_event.h"
-#include "utils.h"
-#include "styles.h"
+#include "UI/custom_event.h"
+#include "UI/utils.h"
+#include "UI/styles.h"
 
 #ifdef __cplusplus
 extern "C" {
