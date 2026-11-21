@@ -16,23 +16,23 @@
 
 extern SPI_HandleTypeDef hspi2;
 
-#define W5500_OM_VAR   0x00     /* 变长：连续读写用 */
-#define W5500_OM_1B    0x01     /* 固定 1 字节：单寄存器用 */
+#define W5500_OM_VAR 0x00 /* 变长：连续读写用 */
+#define W5500_OM_1B 0x01  /* 固定 1 字节：单寄存器用 */
 
-#define W5500_IO_MAX   256      /* 单次收发上限 */
-static uint8_t s_tx[3 + W5500_IO_MAX];   /* SPI 帧缓冲（帧头 + 数据） */
-static uint8_t s_rx[3 + W5500_IO_MAX];   /* SPI 接收缓冲 */
-static uint8_t io_buf[W5500_IO_MAX];     /* 用户数据用途，和 SPI 缓冲分开，免得互相踩 */
+#define W5500_IO_MAX 256               /* 单次收发上限 */
+static uint8_t s_tx[3 + W5500_IO_MAX]; /* SPI 帧缓冲（帧头 + 数据） */
+static uint8_t s_rx[3 + W5500_IO_MAX]; /* SPI 接收缓冲 */
+static uint8_t io_buf[W5500_IO_MAX];   /* 用户数据用途，和 SPI 缓冲分开，免得互相踩 */
 
 /* ---------------- 片选 ---------------- */
 //
 // @简介：使能 W5500
 //
-static void W5500_ENABLE(void)  { HAL_GPIO_WritePin(W5500_CS_PORT, W5500_CS_PIN, GPIO_PIN_RESET); }
+static void W5500_ENABLE(void) { HAL_GPIO_WritePin(W5500_CS_PORT, W5500_CS_PIN, GPIO_PIN_RESET); }
 //
 // @简介：禁用 W5500
 //
-static void W5500_DISABLE(void) { HAL_GPIO_WritePin(W5500_CS_PORT, W5500_CS_PIN, GPIO_PIN_SET);   }
+static void W5500_DISABLE(void) { HAL_GPIO_WritePin(W5500_CS_PORT, W5500_CS_PIN, GPIO_PIN_SET); }
 
 /* 把 3 字节帧头写进 s_tx 前三位 */
 //
@@ -46,7 +46,7 @@ static void frame_start(uint16_t addr, uint8_t bsb, uint8_t rwb, uint8_t om)
 {
     s_tx[0] = (uint8_t)(addr >> 8);
     s_tx[1] = (uint8_t)(addr & 0xFF);
-    s_tx[2] = (uint8_t)((bsb << 3) | (rwb << 2) | om);   /* BSB | RWB | OM */
+    s_tx[2] = (uint8_t)((bsb << 3) | (rwb << 2) | om); /* BSB | RWB | OM */
 }
 
 /* ---------------- 寄存器读写 ---------------- */
@@ -62,7 +62,7 @@ uint8_t W5500_ReadReg8(uint16_t addr, uint8_t bsb)
     s_tx[3] = 0xFF;
 
     W5500_ENABLE();
-    HAL_SPI_TransmitReceive(&hspi2, s_tx, s_rx, 4, 10);  // 发送 4 字节，接收 4 字节
+    HAL_SPI_TransmitReceive(&hspi2, s_tx, s_rx, 4, 10); // 发送 4 字节，接收 4 字节
     W5500_DISABLE();
 
     return s_rx[3];
@@ -93,7 +93,8 @@ void W5500_WriteReg8(uint16_t addr, uint8_t bsb, uint8_t val)
 //
 void W5500_ReadBurst(uint16_t addr, uint8_t bsb, uint8_t *buf, uint16_t len)
 {
-    if (len == 0 || len > W5500_IO_MAX) return;
+    if (len == 0 || len > W5500_IO_MAX)
+        return;
 
     frame_start(addr, bsb, 0, W5500_OM_VAR);
     memset(&s_tx[3], 0xFF, len);
@@ -114,7 +115,8 @@ void W5500_ReadBurst(uint16_t addr, uint8_t bsb, uint8_t *buf, uint16_t len)
 //
 void W5500_WriteBurst(uint16_t addr, uint8_t bsb, const uint8_t *buf, uint16_t len)
 {
-    if (len == 0 || len > W5500_IO_MAX) return;
+    if (len == 0 || len > W5500_IO_MAX)
+        return;
 
     frame_start(addr, bsb, 1, W5500_OM_VAR);
     memcpy(&s_tx[3], buf, len);
@@ -133,8 +135,8 @@ void W5500_WriteBurst(uint16_t addr, uint8_t bsb, const uint8_t *buf, uint16_t l
 //
 static uint16_t read16(uint16_t addr, uint8_t bsb)
 {
-    uint8_t hi = W5500_ReadReg8(addr, bsb);    // 高字节
-    uint8_t lo = W5500_ReadReg8((uint16_t)(addr + 1), bsb);    // 低字节
+    uint8_t hi = W5500_ReadReg8(addr, bsb);                 // 高字节
+    uint8_t lo = W5500_ReadReg8((uint16_t)(addr + 1), bsb); // 低字节
     return (uint16_t)((hi << 8) | lo);
 }
 
@@ -162,8 +164,10 @@ static uint8_t wait_sr(uint8_t sn, uint8_t want, uint16_t ms)
     uint8_t bsb = W5500_BSB_SREG(sn);
     while (ms--)
     {
-        if (W5500_ReadReg8(Sn_SR, bsb) == want) return 0;
-        HAL_Delay(1);
+        if (W5500_ReadReg8(Sn_SR, bsb) == want)
+            return 0;
+        vTaskDelay(pdMS_TO_TICKS(1));
+        // 1ms 延时，别把任务挂死
     }
     return 1;
 }
@@ -180,14 +184,16 @@ static uint8_t sock_cmd(uint8_t sn, uint8_t cmd, uint8_t want_sr, uint16_t ms)
 /* 发不改变 Sn_SR 的命令（SEND / RECV），只需等 CR 被清掉 */
 static void cmd_only(uint8_t sn, uint8_t cmd)
 {
-    uint8_t  bsb = W5500_BSB_SREG(sn);
+    uint8_t bsb = W5500_BSB_SREG(sn);
     uint32_t t0;
 
     W5500_WriteReg8(Sn_CR, bsb, cmd);
     t0 = HAL_GetTick();
     while (W5500_ReadReg8(Sn_CR, bsb) != 0)
     {
-        if ((HAL_GetTick() - t0) > 50) break;   /* 超时也放行，别把任务挂死 */
+        if ((HAL_GetTick() - t0) > 50)
+            break;
+        vTaskDelay(1); /* ← 加这一行 */
     }
 }
 
@@ -206,7 +212,7 @@ void W5500_Init(void)
 
     /* 3) 软件复位：W5500 的 socket 状态不随 MCU 复位清除，必须让它自己复位一次。
           复位会清掉 IP/MAC，所以 SetNetInfo 必须放在这之后。 */
-    W5500_WriteReg8(W5500_REG_MR, W5500_BSB_COMMON, 0x80);  // 软件复位
+    W5500_WriteReg8(W5500_REG_MR, W5500_BSB_COMMON, 0x80); // 软件复位
     vTaskDelay(pdMS_TO_TICKS(50));
 }
 
@@ -220,14 +226,14 @@ void W5500_Init(void)
 void W5500_SetNetInfo(void)
 {
     static const uint8_t mac[6] = {0x00, 0x08, 0xDC, 0x11, 0x22, 0x33};
-    static const uint8_t ip[4]  = {192, 168, 1, 200};
-    static const uint8_t sn[4]  = {255, 255, 255, 0};
-    static const uint8_t gw[4]  = {192, 168, 1, 1};
+    static const uint8_t ip[4] = {192, 168, 1, 200};
+    static const uint8_t sn[4] = {255, 255, 255, 0};
+    static const uint8_t gw[4] = {192, 168, 1, 1};
 
     W5500_WriteBurst(W5500_REG_SHAR, W5500_BSB_COMMON, mac, 6);
-    W5500_WriteBurst(W5500_REG_SIPR, W5500_BSB_COMMON, ip,  4);
-    W5500_WriteBurst(W5500_REG_SUBR, W5500_BSB_COMMON, sn,  4);
-    W5500_WriteBurst(W5500_REG_GAR,  W5500_BSB_COMMON, gw,  4);
+    W5500_WriteBurst(W5500_REG_SIPR, W5500_BSB_COMMON, ip, 4);
+    W5500_WriteBurst(W5500_REG_SUBR, W5500_BSB_COMMON, sn, 4);
+    W5500_WriteBurst(W5500_REG_GAR, W5500_BSB_COMMON, gw, 4);
 }
 
 /* ---------------- TCP 服务端 ---------------- */
@@ -244,14 +250,16 @@ uint8_t W5500_TcpOpen(uint8_t sn, uint16_t port)
 {
     uint8_t bsb = W5500_BSB_SREG(sn);
 
-    sock_cmd(sn, W5500_CMD_CLOSE, SOCK_CLOSED, 100);   /* 先确保关干净 */
+    sock_cmd(sn, W5500_CMD_CLOSE, SOCK_CLOSED, 100); /* 先确保关干净 */
 
     write16(Sn_PORT, bsb, port);
-    write16(Sn_MSSR, bsb, 1460);                       /* TCP 必需，别省 */
-    W5500_WriteReg8(Sn_MR, bsb, 0x01);                 /* TCP */
+    write16(Sn_MSSR, bsb, 1460);       /* TCP 必需，别省 */
+    W5500_WriteReg8(Sn_MR, bsb, 0x01); /* TCP */
 
-    if (sock_cmd(sn, W5500_CMD_OPEN,   SOCK_INIT,   100)) return 1;
-    if (sock_cmd(sn, W5500_CMD_LISTEN, SOCK_LISTEN, 100)) return 2;
+    if (sock_cmd(sn, W5500_CMD_OPEN, SOCK_INIT, 100))
+        return 1;
+    if (sock_cmd(sn, W5500_CMD_LISTEN, SOCK_LISTEN, 100))
+        return 2;
     return 0;
 }
 
@@ -262,7 +270,7 @@ uint8_t W5500_TcpOpen(uint8_t sn, uint16_t port)
 #define W5500_TASK_PRIORITY 3
 TaskHandle_t W5500_Task_handle;
 StackType_t W5500_Task_task_stack[W5500_TASK_STACK]; // 静态任务的任务栈以数组存储
-StaticTask_t W5500_Task_tcb;                      // 静态任务的TCB结构体类型
+StaticTask_t W5500_Task_tcb;                         // 静态任务的TCB结构体类型
 void W5500_Task(void *pvParameters);
 
 static void W5500_Task(void *pv);
@@ -274,11 +282,11 @@ BaseType_t W5500_TaskCreate(void)
         (char *)"W5500_Task",
         (configSTACK_DEPTH_TYPE)W5500_TASK_STACK,
         (void *)NULL,
-        (UBaseType_t)W5500_TASK_PRIORITY, // 任务优先级
-        (StackType_t *)W5500_Task_task_stack,  // 任务栈的地址  我们创建的任务栈(数组存储)的地址
-        (StaticTask_t *)&W5500_Task_tcb); // 我们创建的tcb的地址
+        (UBaseType_t)W5500_TASK_PRIORITY,     // 任务优先级
+        (StackType_t *)W5500_Task_task_stack, // 任务栈的地址  我们创建的任务栈(数组存储)的地址
+        (StaticTask_t *)&W5500_Task_tcb);     // 我们创建的tcb的地址
 
-    return (W5500_Task_handle != NULL) ? pdPASS : pdFAIL;   
+    return (W5500_Task_handle != NULL) ? pdPASS : pdFAIL;
 }
 
 /* 把收到的数据原样回发，验证 RX/TX 通路 */
@@ -293,7 +301,7 @@ BaseType_t W5500_TaskCreate(void)
     W5500_ReadBurst(rd, W5500_BSB_RXBUF(sn), io_buf, len); // 读取接收缓存数据
 
     write16(Sn_RX_RD, bsb, (uint16_t)(rd + len)); // 更新接收缓存读指针
-    cmd_only(sn, W5500_CMD_RECV);                     // 告诉芯片这段读完了 
+    cmd_only(sn, W5500_CMD_RECV);                     // 告诉芯片这段读完了
 
     W5500_Send(sn, io_buf, len); // 发送数据
 
@@ -308,37 +316,42 @@ BaseType_t W5500_TaskCreate(void)
 // @return 实际发送的字节数
 uint16_t W5500_Send(uint8_t sn, const uint8_t *buf, uint16_t len)
 {
-    uint8_t  bsb = W5500_BSB_SREG(sn);
-    uint16_t wr, free;  //wr 发送缓存写地址 free 发送缓存剩余空间
+    uint8_t bsb = W5500_BSB_SREG(sn);
+    uint16_t wr, free; // wr 发送缓存写地址 free 发送缓存剩余空间
 
     /* TODO 1: 状态不是 SOCK_ESTABLISHED 直接 return 0 */
-    if (W5500_ReadReg8(Sn_SR, bsb) != SOCK_ESTABLISHED) return 0;
+    if (W5500_ReadReg8(Sn_SR, bsb) != SOCK_ESTABLISHED)
+        return 0;
 
     /* TODO 2: free = read16(Sn_TX_FSR, bsb);
                缓冲不够时怎么办？——本课先"能发多少发多少"，
                len > free 就截到 free；free == 0 返回 0 */
     free = read16(Sn_TX_FSR, bsb);
-    if (free == 0) return 0;
-    if (len > free) len = free;
+    if (free == 0)
+        return 0;
+    if (len > free)
+        len = free;
 
     /* TODO 3: wr = read16(Sn_TX_WR, bsb);
                注意写地址 = wr & (2048 - 1)，不是 wr 本身 */
-    wr = read16(Sn_TX_WR, bsb); //接收发送缓存写指针
-    wr = wr & (2048 - 1); // 发送缓存写地址
+    wr = read16(Sn_TX_WR, bsb); // 接收发送缓存写指针
+    wr = wr & (2048 - 1);       // 发送缓存写地址
 
     /* TODO 4: W5500_WriteBurst(写地址, W5500_BSB_TXBUF(sn), buf, len) */
     W5500_WriteBurst(wr, W5500_BSB_TXBUF(sn), buf, len);
 
     /* TODO 5: write16(Sn_TX_WR, bsb, wr + len)，再 cmd_only(sn, W5500_CMD_SEND) */
     write16(Sn_TX_WR, bsb, (uint16_t)(wr + len)); // 更新发送缓存写指针
-    cmd_only(sn, W5500_CMD_SEND); // 发送数据
+    cmd_only(sn, W5500_CMD_SEND);                 // 发送数据
 
     return len;
 }
 
 static void W5500_Task(void *pv)
 {
-    uint8_t sn  = 0;
+    uint32_t last_try = HAL_GetTick();
+
+    uint8_t sn = 0;
     uint8_t bsb = W5500_BSB_SREG(sn);
 
     W5500_Init();
@@ -351,18 +364,21 @@ static void W5500_Task(void *pv)
         {
         case SOCK_ESTABLISHED:
             // echo_once(sn);
-            // 发送数据 
+            // 发送数据
             // W5500_Send(sn, (uint8_t *)"HB 00012345 V1\r\n", sizeof("HB 00012345 V1\r\n") - 1);
             break;
 
-        case SOCK_CLOSE_WAIT:                     /* 对端断开，本端跟着关 */
+        case SOCK_CLOSE_WAIT: /* 对端断开，本端跟着关 */
             sock_cmd(sn, W5500_CMD_DISCON, SOCK_CLOSED, 100);
             break;
 
-        case SOCK_CLOSED:                         /* 掉线，重新监听 */
-            W5500_TcpOpen(sn, 5000);
+        case SOCK_CLOSED:                          /* 掉线，重新监听 */
+            if ((HAL_GetTick() - last_try) > 1000) /* 1 秒一次，不是 50ms */
+            {
+                last_try = HAL_GetTick();
+                W5500_TcpOpen(sn, 5000);
+            }
             break;
-
         default:
             break;
         }
