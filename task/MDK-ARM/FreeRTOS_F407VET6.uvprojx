@@ -470,6 +470,16 @@
               <FilePath>..\Core\Inc\Communication\W5500.H</FilePath>
             </File>
             <File>
+              <FileName>LOG.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\Communication\LOG.c</FilePath>
+            </File>
+            <File>
+              <FileName>LOG.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\Communication\LOG.h</FilePath>
+            </File>
+            <File>
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/main.c</FilePath>

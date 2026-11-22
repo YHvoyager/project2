@@ -13,6 +13,7 @@
 #include <string.h>
 #include "FreeRTOS.h"
 #include "task.h"
+#include "Communication/LOG.h"
 
 extern SPI_HandleTypeDef hspi2;
 
@@ -273,6 +274,8 @@ StackType_t W5500_Task_task_stack[W5500_TASK_STACK]; // 静态任务的任务栈
 StaticTask_t W5500_Task_tcb;                         // 静态任务的TCB结构体类型
 void W5500_Task(void *pvParameters);
 
+static uint8_t s_pump[128]; // 日志泵缓冲区
+
 static void W5500_Task(void *pv);
 
 BaseType_t W5500_TaskCreate(void)
@@ -366,6 +369,12 @@ static void W5500_Task(void *pv)
             // echo_once(sn);
             // 发送数据
             // W5500_Send(sn, (uint8_t *)"HB 00012345 V1\r\n", sizeof("HB 00012345 V1\r\n") - 1);
+            uint16_t n = LOG_Get(s_pump, sizeof(s_pump));
+            if (n)
+            {
+                W5500_Send(sn, s_pump, n);
+            }
+            break;
             break;
 
         case SOCK_CLOSE_WAIT: /* 对端断开，本端跟着关 */
