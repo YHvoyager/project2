@@ -17,6 +17,7 @@ AnyUI 导出同步脚本
 """
 import glob
 import os
+import re
 import shutil
 import sys
 
@@ -26,7 +27,8 @@ except Exception:
     pass
 
 SRC = r"C:\Users\86185\Desktop\anyui_test1"
-DST = r"C:\Users\86185\Desktop\task"
+# 脚本就在工程的 task/ 目录下，跟着工程走，避免复制工程后仍同步到旧路径
+DST = os.path.dirname(os.path.abspath(__file__))
 PROJ = os.path.join(DST, "MDK-ARM", "FreeRTOS_F407VET6.uvprojx")
 
 DST_C = os.path.join(DST, "Core", "Src", "UI")
@@ -34,6 +36,21 @@ DST_H = os.path.join(DST, "Core", "Inc", "UI")
 
 SKIP = {"main.c"}
 GROUP_NAME = "UI"
+
+# 工程里统一用 "UI/xxx.h" 形式引用界面头文件（Core/Inc 在 IncludePath 上）
+UI_HEADER_RE = re.compile(
+    r'#include "(custom_event|utils|styles|setup_ui|setup_screen_0)\.h"'
+)
+
+
+def normalize_includes(path):
+    """把导出文件里的 "xxx.h" 改成工程约定的 "UI/xxx.h"。"""
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        text = f.read()
+    new = UI_HEADER_RE.sub(r'#include "UI/\1.h"', text)
+    if new != text:
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(new)
 
 
 def collect_pairs():
@@ -68,6 +85,7 @@ def sync_files():
         if not os.path.exists(target):
             (new_c if is_c else new_h).append(name)
         shutil.copy2(src, target)
+        normalize_includes(target)
         updated += 1
     return new_c, new_h, updated
 

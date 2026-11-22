@@ -15,9 +15,13 @@ extern "C" {
 
 typedef struct {
     lv_obj_t *screen_0;
-    lv_obj_t *button_1;
-    lv_obj_t *label_3;
-    lv_obj_t *label_2;
+    lv_obj_t *container_43;
+    lv_obj_t *label_44;
+    lv_obj_t *label_45;
+    lv_obj_t *label_46;
+    lv_obj_t *label_47;
+    lv_obj_t *bar_48;
+    lv_obj_t *switch_49;
 } screen_0_struct;
 
 #ifdef __cplusplus

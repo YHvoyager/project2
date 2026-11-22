@@ -18,8 +18,6 @@ extern "C" {
 }
 #endif
 
-/* anyui:preserve begin ui_btn1_toggle */
-void ui_btn1_toggle(lv_event_t *event);
-/* anyui:preserve end ui_btn1_toggle */
+void ui_switch_led(lv_event_t *event);
 
 #endif

@@ -10,37 +10,65 @@
 static void Event(lv_event_t *event);
 
 static screen_0_struct screen_0;
-static lv_style_t label_3_style;
+static lv_style_t screen_0_style;
 
 lv_obj_t *setup_screen_0(void) {
     if (screen_0.screen_0 != NULL) {
         return screen_0.screen_0;
     }
     screen_0.screen_0 = lv_obj_create(NULL);
-    screen_0.button_1 = lv_button_create(screen_0.screen_0);
-    lv_obj_set_pos(screen_0.button_1, 110, 215);
-    lv_obj_set_size(screen_0.button_1, 100, 50);
-    lv_obj_add_event_cb(screen_0.button_1, Event, LV_EVENT_CLICKED, NULL);
-    screen_0.label_3 = lv_label_create(screen_0.button_1);
-    lv_obj_set_pos(screen_0.label_3, 28, 25);
-    lv_obj_set_size(screen_0.label_3, 89, LV_PCT(33));
-    lv_label_set_text(screen_0.label_3, "ON\n");
-    lv_label_set_long_mode(screen_0.label_3, LV_LABEL_LONG_WRAP);
-    lv_style_init(&label_3_style);
-    lv_style_set_text_color(&label_3_style, lv_color_hex(0xff0000));
-    lv_style_set_text_font(&label_3_style, &lv_font_montserrat_12);
-    lv_obj_add_style(screen_0.label_3, &label_3_style,
+    lv_obj_remove_flag(screen_0.screen_0, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollbar_mode(screen_0.screen_0, LV_SCROLLBAR_MODE_OFF);
+    lv_style_init(&screen_0_style);
+    lv_style_set_bg_color(&screen_0_style, lv_color_hex(0x549ef7));
+    lv_style_set_bg_opa(&screen_0_style, 255);
+    lv_style_set_pad_top(&screen_0_style, 12);
+    lv_style_set_pad_right(&screen_0_style, 12);
+    lv_style_set_pad_bottom(&screen_0_style, 12);
+    lv_style_set_pad_left(&screen_0_style, 12);
+    lv_style_set_border_width(&screen_0_style, 0);
+    lv_obj_add_style(screen_0.screen_0, &screen_0_style,
                      LV_PART_MAIN | LV_STATE_DEFAULT);
-    screen_0.label_2 = lv_label_create(screen_0.button_1);
-    lv_obj_set_align(screen_0.label_2, LV_ALIGN_CENTER);
-    lv_obj_set_pos(screen_0.label_2, 0, 0);
-    lv_obj_set_size(screen_0.label_2, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_label_set_text(screen_0.label_2, "D3");
-    lv_label_set_long_mode(screen_0.label_2, LV_LABEL_LONG_WRAP);
+    screen_0.container_43 = lv_obj_create(screen_0.screen_0);
+    lv_obj_set_pos(screen_0.container_43, 11, -4);
+    lv_obj_set_size(screen_0.container_43, 275, 177);
+    screen_0.label_44 = lv_label_create(screen_0.screen_0);
+    lv_obj_set_pos(screen_0.label_44, 69, 15);
+    lv_obj_set_size(screen_0.label_44, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_label_set_text(screen_0.label_44, "Temp");
+    lv_label_set_long_mode(screen_0.label_44, LV_LABEL_LONG_WRAP);
+    screen_0.label_45 = lv_label_create(screen_0.screen_0);
+    lv_obj_set_pos(screen_0.label_45, 168, 15);
+    lv_obj_set_size(screen_0.label_45, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_label_set_text(screen_0.label_45, "Humi");
+    lv_label_set_long_mode(screen_0.label_45, LV_LABEL_LONG_WRAP);
+    screen_0.label_46 = lv_label_create(screen_0.screen_0);
+    lv_obj_set_pos(screen_0.label_46, 69, 59);
+    lv_obj_set_size(screen_0.label_46, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_label_set_text(screen_0.label_46, "00.0");
+    lv_label_set_long_mode(screen_0.label_46, LV_LABEL_LONG_WRAP);
+    screen_0.label_47 = lv_label_create(screen_0.screen_0);
+    lv_obj_set_pos(screen_0.label_47, 168, 59);
+    lv_obj_set_size(screen_0.label_47, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_label_set_text(screen_0.label_47, "00.0\n");
+    lv_label_set_long_mode(screen_0.label_47, LV_LABEL_LONG_WRAP);
+    screen_0.bar_48 = lv_bar_create(screen_0.screen_0);
+    lv_obj_set_pos(screen_0.bar_48, 38, 129);
+    lv_obj_set_size(screen_0.bar_48, 220, 24);
+    lv_bar_set_range(screen_0.bar_48, 0, 100);
+    lv_bar_set_mode(screen_0.bar_48, LV_BAR_MODE_NORMAL);
+    lv_bar_set_value(screen_0.bar_48, 25, LV_ANIM_OFF);
+    lv_bar_set_start_value(screen_0.bar_48, 0, LV_ANIM_OFF);
+    lv_bar_set_orientation(screen_0.bar_48, LV_BAR_ORIENTATION_AUTO);
+    screen_0.switch_49 = lv_switch_create(screen_0.screen_0);
+    lv_obj_set_pos(screen_0.switch_49, 99, 192);
+    lv_obj_set_size(screen_0.switch_49, 80, 36);
+    lv_obj_remove_state(screen_0.switch_49, LV_STATE_CHECKED);
+    lv_obj_add_event_cb(screen_0.switch_49, Event, LV_EVENT_VALUE_CHANGED, NULL);
     return screen_0.screen_0;
 }
 
 static void Event(lv_event_t *event) {
     LV_UNUSED(event);
-    ui_btn1_toggle(event);
+    ui_switch_led(event);
 }

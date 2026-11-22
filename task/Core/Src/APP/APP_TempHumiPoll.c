@@ -34,12 +34,14 @@ BaseType_t TempHumiPoll_TaskCreate(void)
     return (TempHumiPoll_handle != NULL) ? pdPASS : pdFAIL;
 }
 
+static TH_Value_t s_th; // 最近一次采集的温度湿度值
+
 static void TempHumiPoll_Task(void *pvParameters)
 {
     TickType_t xLastWakeTime;
     uint16_t regs[2];
     int16_t t_raw;
-    int ret;
+    int ret; // 读取结果
 
     (void)pvParameters;
 
@@ -55,6 +57,13 @@ static void TempHumiPoll_Task(void *pvParameters)
         {
             t_raw = (int16_t)regs[1]; /* 负温是 16 位补码 */
 
+            taskENTER_CRITICAL();
+            s_th.Humi_x10 = regs[0];
+            s_th.Temp_x10 = t_raw;
+            s_th.valid = 1;
+            s_th.count++;
+            taskEXIT_CRITICAL();
+
             printf("[TH] Humi: %d.%d %%RH   Temp: %d.%d C\r\n",
                    regs[0] / 10, regs[0] % 10,   /* 559 → 55.9 */
                    t_raw / 10, abs(t_raw % 10)); /* -101 → -10.1 */
@@ -62,8 +71,20 @@ static void TempHumiPoll_Task(void *pvParameters)
         else
         {
             printf("[TH] read fail, ret=%d\r\n", ret);
+
+            taskENTER_CRITICAL();
+            s_th.valid = 0;
+            s_th.count++;
+            taskEXIT_CRITICAL();
         }
 
         xTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(TH_POLL_PERIOD_MS));
     }
+}
+
+void TH_GetValue(TH_Value_t *out)
+{
+    taskENTER_CRITICAL();
+    *out = s_th;
+    taskEXIT_CRITICAL();
 }
