@@ -7,6 +7,7 @@
 #include "Communication/Modbus.h"
 #include "Communication/W5500.h"
 #include "APP/APP_LVGL.h"
+#include "Communication/ESP12S.h"
 
 /* 启动任务的配置 */
 #define START_TASK_STACK 256
@@ -107,6 +108,11 @@ void start_task(void *pvParameters)
         printf("[LVGL] task create success\r\n");
     else
         printf("[LVGL] task create fail\r\n");
+
+    if (ESP12S_TaskCreate() == pdPASS)
+        printf("[ESP] task create success\r\n");
+    else
+        printf("[ESP] task create fail\r\n");
 
     task1_handle = xTaskCreateStatic(
         (TaskFunction_t)task1,

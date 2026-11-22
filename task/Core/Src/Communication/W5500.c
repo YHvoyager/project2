@@ -14,6 +14,8 @@
 #include "FreeRTOS.h"
 #include "task.h"
 #include "Communication/LOG.h"
+#include "main.h"
+#include "usart.h"
 
 extern SPI_HandleTypeDef hspi2;
 
@@ -24,6 +26,16 @@ extern SPI_HandleTypeDef hspi2;
 static uint8_t s_tx[3 + W5500_IO_MAX]; /* SPI 帧缓冲（帧头 + 数据） */
 static uint8_t s_rx[3 + W5500_IO_MAX]; /* SPI 接收缓冲 */
 static uint8_t io_buf[W5500_IO_MAX];   /* 用户数据用途，和 SPI 缓冲分开，免得互相踩 */
+
+#define RX_LINE_MAX 64
+static char s_line[RX_LINE_MAX]; // 接收缓存
+static uint16_t s_line_len;      // 接收缓存长度
+static uint8_t s_line_overflow;  // 接收缓存溢出标志
+
+static uint8_t s_pump_en = 1; /* 日志泵默认开 */
+
+static void rx_feed(const uint8_t *p, uint16_t n, uint8_t sn);
+static void rx_on_line(uint8_t sn);
 
 /* ---------------- 片选 ---------------- */
 //
@@ -350,6 +362,113 @@ uint16_t W5500_Send(uint8_t sn, const uint8_t *buf, uint16_t len)
     return len;
 }
 
+//
+// @简介：接收数据
+// @param sn socket 号
+// @param buf 数据指针
+// @param len 数据长度
+// @return 实际接收的字节数
+uint16_t W5500_Recv(uint8_t sn, uint8_t *buf, uint16_t max)
+{
+    if (max == 0)
+        return 0;
+
+    uint8_t bsb = W5500_BSB_SREG(sn); // 接收发送缓存写指针
+    uint16_t rr, used;                // rr 接收缓存读地址 used 接收缓存剩余空间
+
+    /* TODO 1: 状态不是 SOCK_ESTABLISHED 直接 return 0 */
+    uint8_t sr = W5500_ReadReg8(Sn_SR, bsb);
+    if (sr != SOCK_ESTABLISHED && sr != SOCK_CLOSE_WAIT)
+        return 0;
+
+    /* TODO 2: used = read16(Sn_RX_RSR, bsb);
+               缓冲不够时怎么办？——本课先"能接收多少接收多少"，
+               len > used 就截到 used；used == 0 返回 0 */
+    used = read16(Sn_RX_RSR, bsb); // 接收缓存剩余空间
+    if (used == 0)
+        return 0;
+    if (max > used)
+        max = used;
+    if (max > W5500_IO_MAX)
+        max = W5500_IO_MAX;
+
+    /* TODO 3: rr = read16(Sn_RX_RD, bsb);
+               注意写地址 = rr & (2048 - 1)，不是 rr 本身 */
+    rr = read16(Sn_RX_RD, bsb); // 接收发送缓存读指针
+
+    /* TODO 4: W5500_ReadBurst(写地址, W5500_BSB_RXBUF(sn), buf, max) */
+    W5500_ReadBurst(rr, W5500_BSB_RXBUF(sn), buf, max);
+
+    /* TODO 5: write16(Sn_RX_RD, bsb, rr + max)，再 cmd_only(sn, W5500_CMD_RECV) */
+    write16(Sn_RX_RD, bsb, (uint16_t)(rr + max)); // 更新接收缓存读指针
+    cmd_only(sn, W5500_CMD_RECV);                 // 接收数据
+
+    return max;
+}
+
+//
+// @brief 接收数据
+// @param p 数据指针
+// @param n 数据长度
+static void rx_feed(const uint8_t *p, uint16_t n, uint8_t sn) // 接收数据
+{
+    if (p == NULL || n <= 0u)
+        return;
+
+    for (uint16_t i = 0; i < n; i++)
+    {
+        uint8_t c = p[i];
+
+        if (c == '\r')
+            continue;
+        if (c == '\n')
+        {
+            if (!s_line_overflow) /* 溢出过的半条不许执行 */
+            {
+                s_line[s_line_len] = '\0'; /* 自己补结尾，才能 strcmp */
+                rx_on_line(sn);
+            }
+            s_line_len = 0; /* ③ 唯一的复位点 */
+            s_line_overflow = 0;
+            continue;
+        }
+
+        if (s_line_len < RX_LINE_MAX - 1) /* ④ 留一格给 '\0' */
+            s_line[s_line_len++] = c;
+        else
+            s_line_overflow = 1; /* 满了一直置位，直到 '\n' */
+    }
+}
+
+static void rx_on_line(uint8_t sn)
+{
+    if (s_line_len == 0)
+        return;
+
+    if (strcmp(s_line, "LOG ON") == 0)
+    {
+        s_pump_en = 1;
+        W5500_Send(sn, (const uint8_t *)"OK\r\n", 4);
+        return;
+    }
+    if (strcmp(s_line, "LOG OFF") == 0)
+    {
+        s_pump_en = 0;
+        W5500_Send(sn, (const uint8_t *)"OK\r\n", 4);
+        return;
+    }
+
+    if (strcmp(s_line, "AT") == 0)
+    {
+        HAL_UART_Transmit(&huart3, (uint8_t *)"AT\r\n", 4, 100);
+        printf(">> %s\r\n", s_line); /* 只打日志，不回给 PC 的应答通道 */
+        return;
+    }
+    W5500_Send(sn, (const uint8_t *)"ERR\r\n", 5);
+}
+
+static uint8_t rxbuf[256]; /* 搬运桶，和 s_pump 分开 */
+
 static void W5500_Task(void *pv)
 {
     uint32_t last_try = HAL_GetTick();
@@ -366,28 +485,46 @@ static void W5500_Task(void *pv)
         switch (W5500_ReadReg8(Sn_SR, bsb))
         {
         case SOCK_ESTABLISHED:
-            // echo_once(sn);
-            // 发送数据
-            // W5500_Send(sn, (uint8_t *)"HB 00012345 V1\r\n", sizeof("HB 00012345 V1\r\n") - 1);
-            uint16_t n = LOG_Get(s_pump, sizeof(s_pump));
+        {
+            /* ① 先收：把芯片环形缓存里的命令搬出来 */
+            uint16_t n = W5500_Recv(sn, rxbuf, sizeof(rxbuf));
             if (n)
+                rx_feed(rxbuf, n, sn); /* ② 解析：攒行 / 执行命令 */
+
+            /* ③ 再发：把 printf 攒下的日志推出去 */
+            if (s_pump_en)
             {
-                W5500_Send(sn, s_pump, n);
+                if (LOG_TakeOverflow()) /* 读并清标志 */
+                    W5500_Send(sn, (const uint8_t *)"*** LOG OVERFLOW ***\r\n", 23);
+
+                n = LOG_Get(s_pump, sizeof(s_pump));
+                if (n)
+                    W5500_Send(sn, s_pump, n);
             }
             break;
-            break;
+        }
 
-        case SOCK_CLOSE_WAIT: /* 对端断开，本端跟着关 */
+        case SOCK_CLOSE_WAIT:
+        {
+            /* 对端发了 FIN，但缓存里可能还有没取完的字节，先排空再拆 */
+            uint16_t n;
+            uint8_t guard = 0;
+            while (guard++ < 8 && (n = W5500_Recv(sn, rxbuf, sizeof(rxbuf))) > 0)
+                rx_feed(rxbuf, n, sn);
             sock_cmd(sn, W5500_CMD_DISCON, SOCK_CLOSED, 100);
+            LOG_Flush();
             break;
+        }
 
-        case SOCK_CLOSED:                          /* 掉线，重新监听 */
-            if ((HAL_GetTick() - last_try) > 1000) /* 1 秒一次，不是 50ms */
+        case SOCK_CLOSED:
+            /* 掉线重连：1 秒一次，不要 50ms 硬重试 */
+            if ((HAL_GetTick() - last_try) > 1000)
             {
                 last_try = HAL_GetTick();
                 W5500_TcpOpen(sn, 5000);
             }
             break;
+
         default:
             break;
         }

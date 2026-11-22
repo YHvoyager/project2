@@ -4,7 +4,7 @@
 #include "APP/APP_TempHumiPoll.h"
 
 #define LVGL_TASK_STACK 1536 /* 单位 word，= 6KB 栈 */
-#define LVGL_TASK_PRIORITY 2 /* 低于温湿度/W5500 的 3，采集优先 */
+#define LVGL_TASK_PRIORITY 3 
 
 static StackType_t lvgl_stack[LVGL_TASK_STACK]; // LVGL 任务栈
 static StaticTask_t lvgl_tcb;                   // LVGL 任务控制块
@@ -40,13 +40,12 @@ static void lvgl_task(void *pvParameters)
     setup_ui();
 
     ui_bind_objects();
-    lv_timer_create(ui_data_timer_cb, 33, NULL);   //绑定33ms定时器，用于更新温湿度数据
 
     if (ui_temp_label && ui_humi_label && TH_bar)
     {
         s_last_cycle = 0;
         s_phase_start = lv_tick_get();
-        lv_timer_create(ui_data_timer_cb, 50, NULL);
+        lv_timer_create(ui_data_timer_cb, 33, NULL);
         printf("[UI] data timer started\r\n");
     }
     else
