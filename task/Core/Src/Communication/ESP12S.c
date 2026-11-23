@@ -1,7 +1,82 @@
 #include "Communication/ESP12S.h"
+#include "semphr.h"
 
 #define ESP_RING_SIZE 1024u
 #define ESP_RING_MASK (ESP_RING_SIZE - 1u)
+
+/* UI 显示环冲：给 TFT 上的串口助手用。
+ * 生产者有两个（ESP12S_Task 收行、LVGL 任务发 TX 回显），所以写入进临界区；
+ * 消费者只有 LVGL 任务。满了挤掉最旧的，不丢新数据。 */
+#define ESP_UI_RING_SIZE 2048u
+#define ESP_UI_RING_MASK (ESP_UI_RING_SIZE - 1u)
+
+static uint8_t esp_ui_ring[ESP_UI_RING_SIZE];
+static volatile uint16_t esp_ui_head; /* 生产者改 */
+static volatile uint16_t esp_ui_tail; /* 消费者改 */
+
+static void esp_ui_put(const char *s, uint16_t n)
+{
+    uint16_t i;
+    uint16_t used;
+
+    if (s == NULL || n == 0u)
+        return;
+
+    taskENTER_CRITICAL();
+    used = (uint16_t)(esp_ui_head - esp_ui_tail);
+    if ((uint16_t)(used + n) > ESP_UI_RING_SIZE)
+    {
+        /* 挤掉最旧的 (used + n - SIZE) 个字节 */
+        esp_ui_tail += (uint16_t)(used + n - ESP_UI_RING_SIZE);
+    }
+    for (i = 0; i < n; i++)
+    {
+        esp_ui_ring[esp_ui_head & ESP_UI_RING_MASK] = (uint8_t)s[i];
+        esp_ui_head++;
+    }
+    taskEXIT_CRITICAL();
+}
+
+/* 把一条发出的内容回显成 "> xxx\r\n"（串口助手惯例） */
+static void esp_ui_echo_tx(const char *s, uint16_t n)
+{
+    esp_ui_put("> ", 2u);
+    esp_ui_put(s, n);
+    if (n == 0u || s[n - 1u] != '\n')
+        esp_ui_put("\r\n", 2u);
+}
+
+uint16_t ESP_UiTake(char *dst, uint16_t max)
+{
+    uint16_t n = 0;
+
+    if (dst == NULL || max == 0u)
+        return 0u;
+
+    while (n < max && esp_ui_head != esp_ui_tail)
+    {
+        dst[n++] = (char)esp_ui_ring[esp_ui_tail & ESP_UI_RING_MASK];
+        esp_ui_tail++;
+    }
+    return n;
+}
+
+/* 发送互斥：ESP12S_Task 的 AT 心跳和用户点 Send 可能撞上，
+ * HAL_UART_Transmit 是阻塞轮询，同时进会把字节交错成乱码。 */
+static StaticSemaphore_t esp_tx_mutex_buf;
+static SemaphoreHandle_t esp_tx_mutex = NULL;
+
+static void esp_tx_lock(void)
+{
+    if (esp_tx_mutex != NULL)
+        xSemaphoreTake(esp_tx_mutex, portMAX_DELAY);
+}
+
+static void esp_tx_unlock(void)
+{
+    if (esp_tx_mutex != NULL)
+        xSemaphoreGive(esp_tx_mutex);
+}
 
 static uint8_t esp_dma[ESP_RX_SIZE]; /* DMA 直接写的 */
 static uint16_t esp_last;            /* 上次从 DMA 搬到环冲的位置 */
@@ -18,6 +93,11 @@ static volatile uint16_t esp_tail; /* 只有任务改 */
 void ESP_Init(void)
 {
     esp_last = 0;
+
+    /* 发送互斥量：只需要创建一次 */
+    if (esp_tx_mutex == NULL)
+        esp_tx_mutex = xSemaphoreCreateMutexStatic(&esp_tx_mutex_buf);
+
     HAL_UART_Receive_DMA(&huart3, esp_dma, ESP_RX_SIZE);
     __HAL_UART_ENABLE_IT(&huart3, UART_IT_IDLE); /* 少这句永远收不到事件 */
 }
@@ -120,6 +200,11 @@ uint8_t ESP_ReadLine(char *out, uint16_t max, uint32_t timeout_ms)
 
             s_line[s_line_len] = '\0';
 
+            /* 镜像到 UI 显示通道：这是 TFT 上 receive 区的数据来源。
+             * 只镜像完整行，半行不显示 —— 否则会看到半截被拆开的 URC。 */
+            esp_ui_put(s_line, s_line_len);
+            esp_ui_put("\r\n", 2u);
+
             k = (uint16_t)(max - 1);
             if (s_line_len < k)
                 k = s_line_len;
@@ -150,7 +235,24 @@ void ESP_SendLine(const char *cmd)
     buf[n++] = '\r';
     buf[n++] = '\n';
 
+    esp_ui_echo_tx(cmd, (uint16_t)strlen(cmd)); /* 回显到 TFT，不受 128 截断影响 */
+
+    esp_tx_lock();
     HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+    esp_tx_unlock();
+}
+
+/* 裸发送，一个字节都不加。串口助手的 Send 按钮走这条，后缀由用户点 "\r\n" 自己加。 */
+void ESP_SendRaw(const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0u)
+        return;
+
+    esp_ui_echo_tx((const char *)data, len); /* 末尾不是 \n 时自动补换行，防止两行粘连 */
+
+    esp_tx_lock();
+    HAL_UART_Transmit(&huart3, (uint8_t *)data, len, 200);
+    esp_tx_unlock();
 }
 
 /* 丢弃环冲里所有未读字节，并把半行也清掉。
@@ -326,6 +428,22 @@ BaseType_t ESP12S_TaskCreate(void)
     return (ESP12S_Task_handle != NULL) ? pdPASS : pdFAIL;
 }
 
+/* 空闲时持续收。ESP_ReadLine 拿完整行时已自动镜像到 UI，这里只负责"别停读"，
+ * 否则手动发的指令若在 ESP_Cmd 的 1 秒窗口外回来，TFT 上就一直不显示。 */
+static void esp_drain(uint16_t max_lines)
+{
+    char line[128];
+
+    while (max_lines-- > 0u)
+    {
+        if (!ESP_ReadLine(line, sizeof(line), 5))
+            break; /* 5ms 没整行就收工，别在这儿空转 */
+
+        if (line[0] != '\0')
+            printf("[RX] %s\r\n", line);
+    }
+}
+
 static void ESP12S_Task(void *pv)
 {
     ESP_Init(); /* 启动 DMA + IDLE，此时波特率是 usart.c 里的 115200 */
@@ -354,10 +472,19 @@ static void ESP12S_Task(void *pv)
     printf("[CMD] GMR  -> %d\r\n", ESP_Cmd("AT+GMR", 2000)); /* 打一次版本信息 */
 
     /* ================= 临时测试循环 =================
-     * 下一步会替换成：CWMODE → CWJAP → MQTTUSERCFG → MQTTCONN → 循环 PUB */
+     * 下一步会替换成：CWMODE → CWJAP → MQTTUSERCFG → MQTTCONN → 循环 PUB
+     *
+     * 心跳周期拆成 30 片 100ms，片与片之间排空接收缓冲：
+     * TFT 上的 receive 区因此是实时的（最迟 100ms），
+     * 而不是"每 3 秒才批量刷一次"。 */
     while (1)
     {
-        printf("[CMD] AT   -> %d\r\n", ESP_Cmd("AT", 1000));
-        vTaskDelay(pdMS_TO_TICKS(3000));
+        for (uint8_t i = 0; i < 30u; i++)
+        {
+            esp_drain(8); /* 每次最多处理 8 行，防止大流量时霸占 CPU */
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+
+        // printf("[CMD] AT   -> %d\r\n", ESP_Cmd("AT", 1000));
     }
 }

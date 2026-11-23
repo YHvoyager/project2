@@ -9,4 +9,13 @@
 
 uint8_t APP_LVGL_TaskCreate(void);  
 
+/* UI 对象句柄。AnyUI 把控件关在 static 结构体里，外部拿不到，
+ * 所以在界面建好后按对象树路径取一次，存成全局给按钮回调和定时器用。
+ * 只能在 LVGL 任务里、setup_ui() 之后调用；没建好时返回 NULL。 */
+lv_obj_t *APP_UI_TempLabel(void);   /* label_46  温度数值 */
+lv_obj_t *APP_UI_HumiLabel(void);   /* label_47  湿度数值 */
+lv_obj_t *APP_UI_LedSwitch(void);   /* switch_49 总开关 */
+lv_obj_t *APP_UI_SendArea(void);    /* tab_60 的 text_area_63 —— 发送输入区 */
+lv_obj_t *APP_UI_RecvArea(void);    /* tab_60 的 text_area_70 —— 接收显示区 */
+
 #endif

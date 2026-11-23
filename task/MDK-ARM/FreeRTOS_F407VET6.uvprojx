@@ -1448,7 +1448,12 @@
               <FileType>5</FileType>
               <FilePath>..\Core\Inc\UI\custom_event.h</FilePath>
             </File>
-          </Files>
+                      <File>
+              <FileName>lv_font_font_zh_16.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\UI\fonts\lv_font_font_zh_16.c</FilePath>
+            </File>
+</Files>
         </Group>
         <Group>
           <GroupName>Src/APP</GroupName>

@@ -1,49 +1,104 @@
-#include "lvgl.h"          /* LVGL 类型：lv_display_t / lv_area_t / flush 相关 */
-#include "LVGL/LCD.h"      /* LCD 宏与函数：LCD_CS_L / LCD_DC_H / LCD_SetWindow */
-#include "spi.h"           /* 声明 hspi1：extern SPI_HandleTypeDef hspi1 */
+#include "lvgl.h"
+#include "LVGL/LCD.h"
+#include "LVGL/lcd_cfg.h"
+#include "spi.h"
 #include "LVGL/lv_port_disp.h"
+#include <stdio.h>
 
-/* CCM 起始地址，直接当指针用，不占 SRAM 的 ZI */
+/* 每次刷 48 行，320x480 分 10 块。
+ * 改这个只减少开窗次数，不改变总字节数 —— 提速靠的是位深和 SPI 时钟。 */
+#define MY_DRAW_BUF_ROWS 48u
+#define MY_DRAW_BUF_SIZE (LCD_W * MY_DRAW_BUF_ROWS * 2u) /* 30720 */
+
+#if LCD_PIXEL_RGB565
+/* 零拷贝：DMA 直接读这块缓冲，必须在普通 SRAM。
+ * CCM(0x10000000) 只有 CPU 能访问，放那儿 DMA 读不到，现象是静默黑屏。 */
+__attribute__((aligned(4)))
+static uint8_t s_draw_buf[MY_DRAW_BUF_SIZE];
+#else
+/* 18bit：绘制缓冲放 CCM（DMA 不碰它），另开一块 SRAM 中转给 DMA */
 #define CCM_BASE ((uint8_t *)0x10000000U)
-#define MY_DRAW_BUF_SIZE (320u * 48u * 2u) /* 30720，注意别和 LVGL 内部的 LV_DRAW_BUF_SIZE 重名 */
-/* DMA 要长时间访问，绝不能放栈 */
-#define LV_TX_BUF_SIZE   (320u * 48u * 3u)      /* 46080 */
+#define s_draw_buf CCM_BASE
+#define LV_TX_BUF_SIZE   (LCD_W * MY_DRAW_BUF_ROWS * 3u) /* 46080 */
+static uint8_t s_tx_buf[LV_TX_BUF_SIZE];
+#endif
 
-static uint8_t       s_tx_buf[LV_TX_BUF_SIZE];
-static lv_display_t *s_disp = NULL;            /* 回调里要用它交回执 */
+static lv_display_t *s_disp = NULL;
+
+#if LCD_PIXEL_RGB565
+/* 原地交换 RGB565 高低字节。LVGL 是小端，ILI9488 16bit 模式要求高字节先出。
+ * 按 32 位批量做，一次两个像素。 */
+static void rgb565_swap(uint16_t *buf, uint32_t n)
+{
+    uint32_t *p = (uint32_t *)buf;
+    uint32_t  pairs = n >> 1;
+    uint32_t  i;
+
+    for (i = 0; i < pairs; i++)
+    {
+        uint32_t v = p[i];
+        p[i] = ((v & 0x00FF00FFu) << 8) | ((v & 0xFF00FF00u) >> 8);
+    }
+
+    if (n & 1u)
+    {
+        uint16_t v = buf[n - 1u];
+        buf[n - 1u] = (uint16_t)((v << 8) | (v >> 8));
+    }
+}
+#endif
 
 static void disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    /* 1.一次要刷新多大一块 */
-    uint32_t w = lv_area_get_width(area);  // 获取刷新区域的宽度
-    uint32_t h = lv_area_get_height(area); // 获取刷新区域的高度
-    uint32_t total = w * h;                // 计算刷新区域的像素数
+    uint32_t total = lv_area_get_width(area) * lv_area_get_height(area);
+    HAL_StatusTypeDef st;
 
-    uint32_t i;
-    const uint16_t *src = (const uint16_t *)px_map;
-    uint8_t *d = s_tx_buf;
-
-    /* ★ 把本块像素全部转换进 s_tx_buf */
-    for (i = 0; i < total; i++)
-    {
-        uint16_t c = *src++;
-        *d++ = (uint8_t)((c >> 8) & 0xF8);     /* R */
-        *d++ = (uint8_t)((c >> 3) & 0xFC);     /* G */
-        *d++ = (uint8_t)(c << 3);              /* B */
+#if LCD_PIXEL_RGB565
+    {   /* 首次 flush 打一次地址：0x2000xxxx 正常，0x1000xxxx 是 CCM，DMA 读不到 */
+        static uint8_t s_dbg_done = 0;
+        if (!s_dbg_done)
+        {
+            s_dbg_done = 1;
+            printf("[DISP] px_map=%p draw_buf=%p total=%lu\r\n",
+                   (void *)px_map, (void *)s_draw_buf, (unsigned long)total);
+        }
     }
 
-    /* 2.开窗：告诉屏幕我要写这块矩形 */
+    rgb565_swap((uint16_t *)px_map, total);
+
     LCD_SetWindow((uint16_t)area->x1, (uint16_t)area->y1,
                   (uint16_t)area->x2, (uint16_t)area->y2);
-
-    /* 3.压住CS、切换到数据模式 */
     LCD_CS_L();
     LCD_DC_H();
 
-    /* 4. 启动 DMA，然后立刻返回 —— 不许在这儿拉 CS、不许调 flush_ready */
-    if (HAL_SPI_Transmit_DMA(&hspi1, s_tx_buf, (uint16_t)(total * 3U)) != HAL_OK)
+    st = HAL_SPI_Transmit_DMA(&hspi1, px_map, (uint16_t)(total * 2U));
+#else
+    /* 18bit：逐像素展开成 RGB666 三字节，再发中转缓冲 */
     {
-        /* 启动失败（通常是 BUSY）：当场收尾，否则 LVGL 会永远等下去 */
+        uint32_t i;
+        const uint16_t *src = (const uint16_t *)px_map;
+        uint8_t *d = s_tx_buf;
+
+        for (i = 0; i < total; i++)
+        {
+            uint16_t c = *src++;
+            *d++ = (uint8_t)((c >> 8) & 0xF8); /* R */
+            *d++ = (uint8_t)((c >> 3) & 0xFC); /* G */
+            *d++ = (uint8_t)(c << 3);          /* B */
+        }
+
+        LCD_SetWindow((uint16_t)area->x1, (uint16_t)area->y1,
+                      (uint16_t)area->x2, (uint16_t)area->y2);
+        LCD_CS_L();
+        LCD_DC_H();
+
+        st = HAL_SPI_Transmit_DMA(&hspi1, s_tx_buf, (uint16_t)(total * 3U));
+    }
+#endif
+
+    /* DMA 启动后立刻返回，CS 和 flush_ready 都留给完成回调 */
+    if (st != HAL_OK)
+    {
         LCD_CS_H();
         lv_display_flush_ready(disp);
     }
@@ -54,14 +109,15 @@ void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
     if (hspi == &hspi1)
     {
         LCD_CS_H();
-        lv_display_flush_ready(s_disp);    /* 现在才算刷完 */
+        lv_display_flush_ready(s_disp);
     }
 }
 
-
 void LVGL_PortDispInit(void)
 {
-    s_disp = lv_display_create(320, 480);
-    lv_display_set_buffers(s_disp, CCM_BASE, NULL, MY_DRAW_BUF_SIZE, LV_DISPLAY_RENDER_MODE_PARTIAL); // 设置缓冲区
-    lv_display_set_flush_cb(s_disp, disp_flush);                                                      // 绑定 flush 函数
+    s_disp = lv_display_create(LCD_W, LCD_H);
+    /* 单缓冲 PARTIAL。双缓冲要再开 30720 字节，当前余量不够，暂不做。 */
+    lv_display_set_buffers(s_disp, s_draw_buf, NULL, MY_DRAW_BUF_SIZE,
+                           LV_DISPLAY_RENDER_MODE_PARTIAL);
+    lv_display_set_flush_cb(s_disp, disp_flush);
 }

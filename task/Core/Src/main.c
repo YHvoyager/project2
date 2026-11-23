@@ -32,6 +32,10 @@
 #include "FreeRTOS_main.h"
 #include "Communication/RS485.h"
 #include "LVGL/LCD.h"
+
+/* 1 = 上电先整屏填红 600ms 再起 LVGL；0 = 跳过。
+ * 排查黑屏用：看到红说明屏/SPI/初始化都通，问题在 LVGL 那侧。平时设 0。 */
+#define LCD_BOOT_SELFTEST   0
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -110,6 +114,13 @@ int main(void)
   Delay_Init(); /* ★ 必须在 LCD_Init 之前，否则 DWT 没使能 → Delay_Us 死循环 */
   LCD_Init();   /* 只初始化屏，不刷色 */
   printf("[LCD] init done\r\n");
+
+#if LCD_BOOT_SELFTEST
+  /* 屏自检：不经过 LVGL，只验证屏 + SPI + 初始化 */
+  LCD_Fill(RED);
+  printf("[LCD] selftest: fill RED, hold 600ms\r\n");
+  Delay_Ms(600);
+#endif
 
   /* ↓↓↓ W5500 初始化：你自己在 W5500.c 里实现后在这里调用 ↓↓↓ */
   /* W5500_Init(); */

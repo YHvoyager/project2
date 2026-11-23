@@ -6,16 +6,125 @@
  */
 
 #include "UI/custom_event.h"
-#include "main.h"           /* HAL_GPIO_WritePin */
+#include "main.h"
+#include "APP/APP_LVGL.h"
+#include "Communication/ESP12S.h"
+#include <string.h>
 
+/* 板载 LED D3 = PA7（PA6 已作 TFT_MISO）。极性反了就把两个宏对调。 */
+#define LED_ON_LEVEL  GPIO_PIN_SET
+#define LED_OFF_LEVEL GPIO_PIN_RESET
+#define LED_LED_PORT  D3_GPIO_Port
+#define LED_LED_PIN   D3_Pin
 
-/* anyui:preserve begin ui_switch_led */
-void ui_switch_led(lv_event_t *event) {
-    lv_obj_t *sw = (lv_obj_t *)lv_event_get_target(event);
+/* anyui:preserve begin ui_btn1_toggle */
+void ui_btn1_toggle(lv_event_t *event)
+{
+    lv_obj_t *btn   = lv_event_get_target(event);
+    lv_obj_t *label = lv_obj_get_child(btn, 0);
 
-    if (lv_obj_has_state(sw, LV_STATE_CHECKED))
-        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_SET);    /* D3 亮 */
+    if (label == NULL)
+        return;
+
+    const char *txt = lv_label_get_text(label);
+
+    if (txt != NULL && txt[0] == 'O' && txt[1] == 'N')
+    {
+        lv_label_set_text(label, "OFF");
+        HAL_GPIO_WritePin(LED_LED_PORT, LED_LED_PIN, LED_ON_LEVEL);
+    }
     else
-        HAL_GPIO_WritePin(GPIOA, GPIO_PIN_7, GPIO_PIN_RESET);  /* D3 灭 */
+    {
+        lv_label_set_text(label, "ON");
+        HAL_GPIO_WritePin(LED_LED_PORT, LED_LED_PIN, LED_OFF_LEVEL);
+    }
+}
+/* anyui:preserve end ui_btn1_toggle */
+
+/* 总开关 -> 板载 LED。
+ * 触发点有两个：switch_49 的 VALUE_CHANGED，以及 AnyUI 顺手绑在 screen 上的
+ * CLICKED（点空白处会冒泡上来，target 是 screen 不是 switch）。
+ * 所以认不出 switch 就退回查全局句柄；逻辑是"读状态→同步灯"，幂等，不会互相打架。 */
+/* anyui:preserve begin ui_switch_led */
+void ui_switch_led(lv_event_t *event)
+{
+    lv_obj_t *sw;
+    uint8_t on;
+
+    sw = (event != NULL) ? (lv_obj_t *)lv_event_get_target(event) : NULL;
+    if (sw == NULL || !lv_obj_check_type(sw, &lv_switch_class))
+        sw = APP_UI_LedSwitch();
+
+    if (sw == NULL)
+        return;
+
+    on = lv_obj_has_state(sw, LV_STATE_CHECKED) ? 1u : 0u;
+
+    HAL_GPIO_WritePin(LED_LED_PORT, LED_LED_PIN, on ? LED_ON_LEVEL : LED_OFF_LEVEL);
+    printf("[UI] switch -> LED %s\r\n", on ? "ON" : "OFF");
 }
 /* anyui:preserve end ui_switch_led */
+
+/* "\r\n" 按钮：给发送区末尾追加回车换行。
+ * 先把光标挪到末尾，否则会插在键盘留下的光标位置。 */
+/* anyui:preserve begin huanhang */
+void huanhang(lv_event_t *event)
+{
+    lv_obj_t *ta = APP_UI_SendArea();
+
+    (void)event;
+
+    if (ta == NULL)
+        return;
+
+    lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST);
+    lv_textarea_add_text(ta, "\r\n");
+}
+/* anyui:preserve end huanhang */
+
+/* anyui:preserve begin Clear */
+void Clear(lv_event_t *event)
+{
+    lv_obj_t *ta = APP_UI_SendArea();
+
+    (void)event;
+
+    if (ta == NULL)
+        return;
+
+    lv_textarea_set_text(ta, "");
+    lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST);
+}
+/* anyui:preserve end Clear */
+
+/* Send：把发送区内容原样发给 ESP-12S。
+ * 走 ESP_SendRaw 而非 ESP_SendLine —— 后者必补 CRLF，"\r\n" 按钮就白加了。
+ * 发完不清空输入区，方便连发同一条；要清就点 Clear。 */
+/* anyui:preserve begin Send */
+void Send(lv_event_t *event)
+{
+    lv_obj_t *ta = APP_UI_SendArea();
+    const char *txt;
+    size_t len;
+
+    (void)event;
+
+    if (ta == NULL)
+        return;
+
+    txt = lv_textarea_get_text(ta);
+    len = (txt != NULL) ? strlen(txt) : 0u;
+
+    if (len == 0u)
+    {
+        printf("[UI] send: empty\r\n");
+        return;
+    }
+
+    if (len > 200u) /* ESP 侧行缓冲是 128 字节级别，挡一下 */
+        len = 200u;
+
+    ESP_SendRaw((const uint8_t *)txt, (uint16_t)len);
+    printf("[UI] send %u bytes\r\n", (unsigned)len);
+}
+/* anyui:preserve end Send */

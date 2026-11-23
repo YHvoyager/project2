@@ -23,6 +23,7 @@ extern "C" {
 
 void setup_ui(void);
 
+extern lv_font_t lv_font_font_zh_16;
 lv_obj_t *setup_screen_0(void);
 
 #ifdef __cplusplus

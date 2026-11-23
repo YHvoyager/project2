@@ -39,18 +39,47 @@ GROUP_NAME = "UI"
 
 # 工程里统一用 "UI/xxx.h" 形式引用界面头文件（Core/Inc 在 IncludePath 上）
 UI_HEADER_RE = re.compile(
-    r'#include "(custom_event|utils|styles|setup_ui|setup_screen_0)\.h"'
+    r'#include "(setup_screen_\d+|setup_ui|styles|utils|custom_event)\.h"'
 )
+
+# AnyUI 把中文字符串导出成 "\u6e29\u5ea6" 这种 C 不认识的转义。
+# ARMCC 5 实测：会吞掉反斜杠，字面变成 "u6e29u5ea6"（屏幕上就是这串字符）。
+# 这里转成八进制 UTF-8 转义 "\346\270\251\345\272\246"，AC5 100% 认。
+UESC_RE = re.compile(r'\\u([0-9a-fA-F]{4})')
+
+# AnyUI 已知 bug：键盘绑定文本域时漏掉 screen_N. 前缀，直接编译失败
+KB_BIND_RE = re.compile(
+    r'(lv_keyboard_set_textarea\(\s*[^,]+,\s*)([A-Za-z_]\w*)(\s*\)\s*;)')
+
+
+def _uesc_to_oct(m):
+    cp = int(m.group(1), 16)
+    if 0xD800 <= cp <= 0xDBFF:      # 代理对，原样留着（BMP 外的字）
+        return m.group(0)
+    return ''.join('\\%03o' % b for b in chr(cp).encode('utf-8'))
 
 
 def normalize_includes(path):
-    """把导出文件里的 "xxx.h" 改成工程约定的 "UI/xxx.h"。"""
+    """导出文件的规范化：
+    1. "xxx.h" → "UI/xxx.h"
+    2. \\uXXXX → 八进制 UTF-8 转义（否则中文全是乱码）
+    3. 补全 lv_keyboard_set_textarea 漏掉的 screen_N. 前缀
+    """
     with open(path, "r", encoding="utf-8", newline="") as f:
         text = f.read()
     new = UI_HEADER_RE.sub(r'#include "UI/\1.h"', text)
+    new = UESC_RE.sub(_uesc_to_oct, new)
+
+    m = re.search(r'setup_screen_(\d+)\.c$', path)
+    qual = 'screen_%s.' % m.group(1) if m else 'screen_0.'
+    new = KB_BIND_RE.sub(
+        lambda mm: mm.group(1) + qual + mm.group(2) + mm.group(3), new)
+
     if new != text:
         with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(new)
+        return True
+    return False
 
 
 def collect_pairs():

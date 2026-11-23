@@ -18,6 +18,22 @@ extern "C" {
 }
 #endif
 
+/* anyui:preserve begin ui_btn1_toggle */
+void ui_btn1_toggle(lv_event_t *event);
+/* anyui:preserve end ui_btn1_toggle */
+
+/* anyui:preserve begin ui_switch_led */
 void ui_switch_led(lv_event_t *event);
+/* anyui:preserve end ui_switch_led */
+
+/* anyui:preserve begin huanhang */
+void huanhang(lv_event_t *event);
+/* anyui:preserve end huanhang */
+/* anyui:preserve begin Clear */
+void Clear(lv_event_t *event);
+/* anyui:preserve end Clear */
+/* anyui:preserve begin Send */
+void Send(lv_event_t *event);
+/* anyui:preserve end Send */
 
 #endif

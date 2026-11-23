@@ -27,6 +27,7 @@
   */
 
 #include "LVGL/LCD.h"
+#include "LVGL/lcd_cfg.h"
 #include "spi.h"
 #include <stdio.h>
 
@@ -119,6 +120,8 @@ static uint8_t SPI_RW(uint8_t dat)
   *         - 太大（如整屏）局部数组会吃掉几百 KB 栈
   *         64 是这个屏 + 这个 HAL 下比较平衡的值。
   */
+#if !LCD_PIXEL_RGB565
+/* 18bit 专用：16bit 模式下不编译，免得白占 Flash 还报"未使用"警告 */
 static void SPI_WritePixels(uint8_t r, uint8_t g, uint8_t b, uint32_t px)
 {
     uint8_t buf[192];
@@ -145,27 +148,23 @@ static void SPI_WritePixels(uint8_t r, uint8_t g, uint8_t b, uint32_t px)
         HAL_SPI_Transmit(&hspi1, buf, (uint16_t)(px * 3U), 200);
     }
 }
+#endif /* !LCD_PIXEL_RGB565 */
 
 /**
-  * @brief  切换 SPI1 的速率。
-  * @param  fast 1 = /8 = 10.5MHz（写屏用）；0 = /16 = 5.25MHz（读屏用）
-  * @note   ILI9488 手册：
-  *           - 写周期最小 50ns，约等于 20MHz 上限
-  *           - 读周期最小 150ns，约等于 6.7MHz 上限
-  *         所以"写可以快、读必须降速"，否则读回来是垃圾数据。
+  * @brief  切换 SPI1 速率。
+  * @param  fast 1 = 写屏速率；0 = 读屏速率
+  * @note   写周期 50ns ≈ 20MHz 上限，读周期 150ns ≈ 6.7MHz，所以读必须降速，
+  *         否则读回来是垃圾数据。分频值在 LVGL/lcd_cfg.h，别在这儿写死。
   *
-  *         SPI1 挂在 APB2 = 84MHz，所以 /8 = 10.5MHz、/16 = 5.25MHz。
-  *         （注意：这个 84MHz 是 APB2 时钟，不是 SYSCLK 168MHz，别算错。）
-  *
-  *         改速率不能直接改 Init 结构体就完事，必须：
-  *         关 SPI -> 改参数 -> 重新 Init -> 开 SPI
+  *         SPI1 挂 APB2 = 84MHz：/8 = 10.5MHz，/4 = 21MHz，/2 = 42MHz，/16 = 5.25MHz。
+  *         改速率必须：关 SPI -> 改参数 -> 重新 Init -> 开 SPI。
   */
 void LCD_SetSpeed(uint8_t fast)
 {
     __HAL_SPI_DISABLE(&hspi1);                    /* 改配置前必须先关外设 */
 
-    hspi1.Init.BaudRatePrescaler = fast ? SPI_BAUDRATEPRESCALER_8
-                                        : SPI_BAUDRATEPRESCALER_16;
+    hspi1.Init.BaudRatePrescaler = fast ? LCD_SPI_WRITE_PRESCALER
+                                        : LCD_SPI_READ_PRESCALER;
 
     HAL_SPI_Init(&hspi1);                          /* 按新参数重新初始化 */
     __HAL_SPI_ENABLE(&hspi1);
@@ -324,15 +323,45 @@ void LCD_SetWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
   */
 void LCD_Fill(uint16_t color)
 {
-    const uint8_t r = (color >> 8) & 0xF8;
-    const uint8_t g = (color >> 3) & 0xFC;
-    const uint8_t b = color << 3;
-
     LCD_SetWindow(0, 0, LCD_W - 1, LCD_H - 1);   /* 开整屏窗口 */
 
     LCD_CS_L();          /* CS 压住，整段事务不松开 */
     LCD_DC_H();          /* 切到数据模式，后面全是像素 */
-    SPI_WritePixels(r, g, b, (uint32_t)LCD_W * LCD_H);
+
+#if LCD_PIXEL_RGB565
+    /* 16bit：每像素 2 字节，高字节先出（0xF800 要发 F8、00，反了会红蓝偏移） */
+    {
+        uint8_t  buf[192];                 /* 96 像素 × 2 字节 */
+        uint32_t px = (uint32_t)LCD_W * LCD_H;
+        const uint8_t hi = (uint8_t)(color >> 8);
+        const uint8_t lo = (uint8_t)(color & 0xFF);
+        uint32_t i;
+
+        for (i = 0; i < 96U; i++)
+        {
+            buf[i * 2U + 0U] = hi;
+            buf[i * 2U + 1U] = lo;
+        }
+
+        while (px >= 96U)
+        {
+            HAL_SPI_Transmit(&hspi1, buf, 192, 200);
+            px -= 96U;
+        }
+        if (px > 0U)
+            HAL_SPI_Transmit(&hspi1, buf, (uint16_t)(px * 2U), 200);
+    }
+#else
+    /* 18bit 模式：每个像素 3 字节，从 RGB565 "展开"成 RGB666 */
+    {
+        const uint8_t r = (color >> 8) & 0xF8;
+        const uint8_t g = (color >> 3) & 0xFC;
+        const uint8_t b = color << 3;
+
+        SPI_WritePixels(r, g, b, (uint32_t)LCD_W * LCD_H);
+    }
+#endif
+
     LCD_CS_H();
 }
 
@@ -389,17 +418,13 @@ void LCD_Init(void)
     LCD_WR_REG(0x36);  LCD_WR_DATA(0x08);
 
     /* ---- ★ 关键 2：像素格式 ---- */
-    /* 0x3A = COLMOD，决定每个像素用几个字节：
-     *      0x55 = 16bit/pixel (RGB565)，每像素 2 字节  <- 省带宽，但本工程没用
-     *      0x66 = 18bit/pixel (RGB666)，每像素 3 字节  <- 本工程用这个
-     *      0x77 = 24bit/pixel (RGB888)，每像素 3 字节
-     *
-     * ★ 为什么选 18bit：这是这块屏已验证的配置。
-     *   代价是比 16bit 多 50% 的传输量（全屏 460800 字节 vs 307200 字节），
-     *   好处是不用处理"高低字节顺序"问题。
-     *   如果以后要提速，可以把这里改成 0x55，但 LVGL 那边的 flush 回调
-     *   必须从"展开成 3 字节"改成"交换高低字节后发 2 字节"。 */
-    LCD_WR_REG(0x3A);  LCD_WR_DATA(0x66);
+    /* 0x3A = COLMOD：0x55 = 16bit(2 字节/像素)，0x66 = 18bit(3 字节/像素)，0x77 = 24bit。
+     * 开关在 LVGL/lcd_cfg.h，lv_port_disp.c 的 flush 必须同步（同一个宏控制）。 */
+#if LCD_PIXEL_RGB565
+    LCD_WR_REG(0x3A);  LCD_WR_DATA(0x55);   /* 16bit / pixel */
+#else
+    LCD_WR_REG(0x3A);  LCD_WR_DATA(0x66);   /* 18bit / pixel */
+#endif
 
     /* ---- 伽马曲线（正/负极性各 15 个参数，厂商校准值）---- */
     LCD_WR_REG(0xE0);                                          /* Positive Gamma */

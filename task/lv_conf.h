@@ -522,6 +522,10 @@
 /*Optionally declare custom fonts here.
  *You can use these fonts as default font too and they will be available globally.
  *E.g. #define LV_FONT_CUSTOM_DECLARE   LV_FONT_DECLARE(my_font_1) LV_FONT_DECLARE(my_font_2)*/
+/* 中文字体：Noto Sans SC 16px 子集（280 字形，约 16KB Flash）
+ * 源码 Core/Src/UI/fonts/lv_font_font_zh_16.c；字表见该文件头注释，加字重跑 lv_font_conv
+ * 注意：这里故意不写 LV_FONT_CUSTOM_DECLARE —— 声明由 AnyUI 的 setup_ui.h 给出
+ *       （它写的是 `extern lv_font_t`，不带 const，两处同时声明会类型冲突） */
 #define LV_FONT_CUSTOM_DECLARE
 
 /*Always set a default font*/

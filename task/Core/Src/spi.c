@@ -19,6 +19,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "spi.h"
+#include "LVGL/lcd_cfg.h"   /* LCD_SPI_WRITE_PRESCALER / LCD_SPI_READ_PRESCALER */
 
 /* USER CODE BEGIN 0 */
 
@@ -47,7 +48,9 @@ void MX_SPI1_Init(void)
   hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi1.Init.NSS = SPI_NSS_SOFT;
-  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;
+  /* 写屏速率由 LVGL/lcd_cfg.h 的 LCD_SPI_WRITE_PRESCALER 决定，
+   * 这里和 LCD_SetSpeed(1) 共用同一个宏，别在这儿写死。 */
+  hspi1.Init.BaudRatePrescaler = LCD_SPI_WRITE_PRESCALER;
   hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
   hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;

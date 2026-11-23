@@ -1,7 +1,11 @@
 #include "APP/APP_LVGL.h"
 #include "LVGL/lv_port_indev.h"
 #include "UI/setup_ui.h" /* AnyUI 导出的界面入口 setup_ui() */
+#include "UI/custom_event.h"
 #include "APP/APP_TempHumiPoll.h"
+#include "Communication/ESP12S.h"
+#include <stdlib.h>
+#include <string.h>
 
 #define LVGL_TASK_STACK 1536 /* 单位 word，= 6KB 栈 */
 #define LVGL_TASK_PRIORITY 3 
@@ -15,10 +19,21 @@ static lv_obj_t *ui_humi_label;
 static lv_obj_t *ui_temp_label;
 static lv_obj_t *TH_bar; // 温湿度条
 
+/* ESP12S 串口助手页用到的三个对象 */
+static lv_obj_t *ui_led_switch; /* switch_49 */
+static lv_obj_t *ui_send_area;  /* text_area_63 发送输入 */
+static lv_obj_t *ui_recv_area;  /* text_area_70 接收显示 */
+
+/* receive 区最多保留多少字符。
+ * lv_conf.h 里 LV_MEM_SIZE 只有 28KB，textarea 的文本是堆里分配的，
+ * 不设上限跑一晚上就把 LVGL 的堆吃光了（现象：界面突然局部不刷新）。 */
+#define UI_RECV_TEXT_MAX 800
+
 static uint32_t s_last_cycle;  // 上次循环时间
 static uint32_t s_phase_start; // 上次循环开始时间
 
 static void ui_data_timer_cb(lv_timer_t *timer);
+static void ui_esp_rx_timer_cb(lv_timer_t *timer);
 static void ui_bind_objects(void);
 
 static uint32_t lv_tick_get_cb(void)
@@ -39,18 +54,33 @@ static void lvgl_task(void *pvParameters)
     /* ---- AnyUI 导出的界面 ---- */
     setup_ui();
 
+    /* ★ 必须在 setup_ui() 之后，界面对象这时候才存在 */
     ui_bind_objects();
 
     if (ui_temp_label && ui_humi_label && TH_bar)
     {
         s_last_cycle = 0;
         s_phase_start = lv_tick_get();
-        lv_timer_create(ui_data_timer_cb, 33, NULL);
+        lv_timer_create(ui_data_timer_cb, 33, NULL); /* 30fps 刷新温湿度 */
         printf("[UI] data timer started\r\n");
     }
     else
     {
-        printf("[UI] bind failed\r\n");
+        printf("[UI] bind failed, temp/humi won't refresh\r\n");
+    }
+
+    if (ui_recv_area)
+    {
+        lv_timer_create(ui_esp_rx_timer_cb, 100, NULL); /* 10Hz 把 ESP 收到的数据贴到屏幕 */
+        printf("[UI] esp rx timer started\r\n");
+    }
+
+    /* 开关初始化：清成"关"，并把灯同步成灭 */
+    if (ui_led_switch)
+    {
+        lv_obj_remove_state(ui_led_switch, LV_STATE_CHECKED);
+        lv_obj_add_event_cb(ui_led_switch, ui_switch_led, LV_EVENT_VALUE_CHANGED, NULL);
+        ui_switch_led(NULL); /* 传 NULL = 以开关当前状态为准 */
     }
 
 #if 0 /* ---- 原来的测试界面，留作回退对照 ---- */
@@ -98,18 +128,96 @@ uint8_t APP_LVGL_TaskCreate(void)
     return (lvgl_handle != NULL) ? pdPASS : pdFAIL;
 }
 
+/* 按"父容器 + 子对象序号"逐层取句柄。不能按 class 搜索：
+ * 同屏有两个内容相同的 lv_label、两个 textarea，搜不唯一。
+ * 序号对应 setup_screen_0.c 的创建顺序，AnyUI 重导出改了顺序会变成 NULL
+ * （有 lv_obj_check_type 校验，不会静默显示错值）。
+ *
+ *   screen_0
+ *   └ tabview_58                       (0)
+ *     ├ tab_59 温湿度页                (0)
+ *     │  ├ switch_49                   (0)
+ *     │  └ container_43                (1)
+ *     │     ├ label_44/45  标题        (0,1)
+ *     │     ├ label_46     温度值      (2)  ← 绑定
+ *     │     ├ label_47     湿度值      (3)  ← 绑定
+ *     │     └ bar_48                   (4)
+ *     └ tab_60 ESP12S 页               (1)
+ *        ├ text_area_70   receive      (0)  ← 接收显示
+ *        ├ huanhang / Clear / Send     (1,2,3)
+ *        ├ text_area_63   send 输入    (4)  ← 发送输入
+ *        └ keyboard_62                 (5)
+ */
 static void ui_bind_objects(void)
 {
-    lv_obj_t *scr = lv_screen_active();
+    lv_obj_t *scr     = lv_screen_active();
+    lv_obj_t *tabview = lv_obj_get_child(scr, 0);
+    lv_obj_t *content = NULL;
+    lv_obj_t *tab_th  = NULL;
+    lv_obj_t *tab_esp = NULL;
 
-    /* 第 2 个 label 是 label_46，第 3 个是 label_47 */
-    ui_temp_label = lv_obj_get_child_by_type(scr, 2, &lv_label_class);
-    ui_humi_label = lv_obj_get_child_by_type(scr, 3, &lv_label_class);
+    if (tabview != NULL && lv_obj_check_type(tabview, &lv_tabview_class))
+        content = lv_tabview_get_content(tabview);
 
-    /* 屏幕上只有这一个 bar */
-    TH_bar = lv_obj_get_child_by_type(scr, 0, &lv_bar_class);
+    if (content != NULL)
+    {
+        /* TabView 的内容容器负责滑动翻页，此设置保留顶部按钮切换。 */
+        lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+        tab_th  = lv_obj_get_child(content, 0);
+        tab_esp = lv_obj_get_child(content, 1);
+    }
+
+    /* ---------- 温湿度页 ---------- */
+    if (tab_th != NULL)
+    {
+        lv_obj_t *cont;
+
+        ui_led_switch = lv_obj_get_child(tab_th, 0); /* switch_49 */
+        if (ui_led_switch != NULL && !lv_obj_check_type(ui_led_switch, &lv_switch_class))
+            ui_led_switch = NULL;
+
+        cont = lv_obj_get_child(tab_th, 1); /* container_43 */
+        if (cont != NULL)
+        {
+            ui_temp_label = lv_obj_get_child(cont, 2); /* label_46 */
+            ui_humi_label = lv_obj_get_child(cont, 3); /* label_47 */
+            TH_bar        = lv_obj_get_child(cont, 4); /* bar_48   */
+
+            if (ui_temp_label != NULL && !lv_obj_check_type(ui_temp_label, &lv_label_class))
+                ui_temp_label = NULL;
+            if (ui_humi_label != NULL && !lv_obj_check_type(ui_humi_label, &lv_label_class))
+                ui_humi_label = NULL;
+            if (TH_bar != NULL && !lv_obj_check_type(TH_bar, &lv_bar_class))
+                TH_bar = NULL;
+        }
+    }
+
+    /* ---------- ESP12S 页 ---------- */
+    if (tab_esp != NULL)
+    {
+        ui_recv_area = lv_obj_get_child(tab_esp, 0); /* text_area_70 */
+        ui_send_area = lv_obj_get_child(tab_esp, 4); /* text_area_63 */
+
+        if (ui_recv_area != NULL && !lv_obj_check_type(ui_recv_area, &lv_textarea_class))
+            ui_recv_area = NULL;
+        if (ui_send_area != NULL && !lv_obj_check_type(ui_send_area, &lv_textarea_class))
+            ui_send_area = NULL;
+    }
+
+    printf("[UI] bind: temp=%p humi=%p bar=%p sw=%p send=%p recv=%p\r\n",
+           (void *)ui_temp_label, (void *)ui_humi_label, (void *)TH_bar,
+           (void *)ui_led_switch, (void *)ui_send_area, (void *)ui_recv_area);
 }
 
+/* ---------------- 句柄导出 ---------------- */
+lv_obj_t *APP_UI_TempLabel(void) { return ui_temp_label; }
+lv_obj_t *APP_UI_HumiLabel(void) { return ui_humi_label; }
+lv_obj_t *APP_UI_LedSwitch(void) { return ui_led_switch; }
+lv_obj_t *APP_UI_SendArea(void)  { return ui_send_area;  }
+lv_obj_t *APP_UI_RecvArea(void)  { return ui_recv_area;  }
+
+/* 温湿度刷新（33ms ≈ 30fps）。数值来自 RS485 采集任务，2 秒一次，
+ * 这里只做"取最新值贴到 label"。进度条复用成距下次采集的倒计时。 */
 static void ui_data_timer_cb(lv_timer_t *timer)
 {
     (void)timer; // 忽略参数
@@ -141,16 +249,68 @@ static void ui_data_timer_cb(lv_timer_t *timer)
 
         lv_label_set_text_fmt(ui_humi_label, "%d.%d",
                               humi / 10, humi % 10);
-
-        lv_bar_set_value(TH_bar, 0, LV_ANIM_OFF);
     }
 
     //2秒走完一圈
     uint32_t elapsed = now - s_phase_start;
     uint32_t pct = elapsed * 100 / TH_POLL_PERIOD_MS;
-    
+
     if (pct > 100u)
         pct = 100u;
 
     lv_bar_set_value(TH_bar, (int32_t)pct, LV_ANIM_OFF);
+}
+
+/* ESP12S 接收显示（100ms）。只搬运不解析 —— 解析在 ESP12S_Task 里，那边才是唯一读者。 */
+static void ui_esp_rx_timer_cb(lv_timer_t *timer)
+{
+    char     buf[129];
+    uint16_t n;
+    uint32_t total = 0;
+    const char *txt;
+    size_t   len;
+
+    (void)timer;
+
+    if (ui_recv_area == NULL)
+        return;
+
+    /* 一次最多搬 8 块，避免某次 ESP 吐一大堆时把 LVGL 任务卡住 */
+    while (total < 1024u)
+    {
+        n = ESP_UiTake(buf, (uint16_t)(sizeof(buf) - 1u));
+        if (n == 0u)
+            break;
+
+        buf[n] = '\0';
+        lv_textarea_add_text(ui_recv_area, buf);
+        total += n;
+    }
+
+    if (total == 0u)
+        return; /* 没新数据，连滚动都不做 */
+
+    /* 文本超上限：保留尾部（最新的行），切点对齐到 UTF-8 字符起始 */
+    txt = lv_textarea_get_text(ui_recv_area);
+    len = (txt != NULL) ? strlen(txt) : 0u;
+
+    if (len > UI_RECV_TEXT_MAX)
+    {
+        static char tail[UI_RECV_TEXT_MAX + 1];
+        size_t keep = UI_RECV_TEXT_MAX;
+        size_t cut  = len - keep;
+
+        /* 不切在多字节字符中间，否则屏幕上出现半截乱码 */
+        while (cut < len && ((uint8_t)txt[cut] & 0xC0u) == 0x80u)
+            cut++;
+
+        keep = len - cut;
+        memcpy(tail, txt + cut, keep);
+        tail[keep] = '\0';
+
+        lv_textarea_set_text(ui_recv_area, tail);
+    }
+
+    /* 贴完滚到最底，否则用户看到的永远是开头的旧内容 */
+    lv_obj_scroll_to_y(ui_recv_area, LV_COORD_MAX, LV_ANIM_OFF);
 }
