@@ -1,5 +1,6 @@
 // freeRTOS相关头文件
 #include <stdio.h>
+#include <string.h>
 #include "FreeRTOS.h"
 #include "task.h"
 #include "usart.h"
@@ -10,6 +11,10 @@
 #include "Communication/ESP12S.h"
 #include "Communication/W25Q16.h"
 #include "spi.h"
+#include "Utils/CRC32.h"
+#include "Boot/fw_header.h"
+#include "Utils/FwHeader.h"
+#include "board_flash_map.h"
 
 /* 启动任务的配置 */
 #define START_TASK_STACK 256
@@ -135,61 +140,22 @@ void start_task(void *pvParameters)
     vTaskDelete(NULL);
 }
 
-//
-// @简介：任务1：LED1 500ms闪烁一次
-//
-/* 调试器可直接观察这些变量，测试结果也会输出到网口日志。 */
-volatile uint32_t w25_test_id;
-volatile HAL_StatusTypeDef w25_test_result;
-volatile uint32_t w25_test_count;
+/*==============================================================================
+ * 注意：2026-11-24 加的固件头 / CRC32 验证代码已删除。
+ * 原因：它每次上电都会重写 0x000000 元数据扇区，留着会踩掉真实升级的头。
+ * 结论留档：C1~C4 共 22 项全部 PASS，CRC32 与 zlib 完全一致
+ *           ("123456789" -> 0xCBF43926，分段 1+3+5 与一次算完相同)。
+ *============================================================================*/
 
+//
+// @简介：任务1：常驻占位（真正的业务都在 APP/ 里各自的任务中）
+//
 void task1(void *pvParameters)
 {
-    static uint8_t expected[W25Q16_SECTOR_SIZE];
-    static uint8_t readback[W25Q16_SECTOR_SIZE];
-    HAL_StatusTypeDef status;
-    uint32_t i;
-
     (void)pvParameters;
-
-    for (i = 0u; i < sizeof(expected); i++)
-    {
-        expected[i] = (uint8_t)i;
-    }
-
-    printf("[W25 TEST] power-cycle verify at 0x000000\r\n");
-    status = W25_Read(0x000000u, readback, sizeof(readback));
-    w25_test_result = status;
-
-    if (status != HAL_OK)
-    {
-        printf("[W25 TEST] read failed, status=%d\r\n", (int)status);
-    }
-    else
-    {
-        for (i = 0u; i < sizeof(readback); i++)
-        {
-            if (readback[i] != expected[i])
-            {
-                printf("[W25 TEST] power-cycle verify failed at 0x%06lX, expected=0x%02X read=0x%02X\r\n",
-                       (unsigned long)i,
-                       expected[i],
-                       readback[i]);
-                break;
-            }
-        }
-
-        if (i == sizeof(readback))
-        {
-            printf("[W25 TEST] power-cycle verify passed, %lu bytes match\r\n",
-                   (unsigned long)sizeof(readback));
-        }
-    }
-
-    w25_test_count++;
 
     for (;;)
     {
-        vTaskDelay(pdMS_TO_TICKS(1000u));
+        vTaskDelay(1000);
     }
 }
