@@ -3,6 +3,7 @@
 #include "LVGL/lcd_cfg.h"
 #include "spi.h"
 #include "LVGL/lv_port_disp.h"
+#include "task.h"
 #include <stdio.h>
 
 /* 每次刷 48 行，320x480 分 10 块。
@@ -24,6 +25,7 @@ static uint8_t s_tx_buf[LV_TX_BUF_SIZE];
 #endif
 
 static lv_display_t *s_disp = NULL;
+static volatile uint8_t s_spi1_dma_done;
 
 #if LCD_PIXEL_RGB565
 /* 原地交换 RGB565 高低字节。LVGL 是小端，ILI9488 16bit 模式要求高字节先出。
@@ -52,6 +54,14 @@ static void disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_ma
 {
     uint32_t total = lv_area_get_width(area) * lv_area_get_height(area);
     HAL_StatusTypeDef st;
+
+    if (SPI1_MutexTake(portMAX_DELAY) != pdTRUE)
+    {
+        lv_display_flush_ready(disp);
+        return;
+    }
+
+    s_spi1_dma_done = 0u;
 
 #if LCD_PIXEL_RGB565
     {   /* 首次 flush 打一次地址：0x2000xxxx 正常，0x1000xxxx 是 CCM，DMA 读不到 */
@@ -96,20 +106,37 @@ static void disp_flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px_ma
     }
 #endif
 
-    /* DMA 启动后立刻返回，CS 和 flush_ready 都留给完成回调 */
+    if (st == HAL_OK)
+    {
+        uint32_t start_tick = HAL_GetTick();
+
+        while (s_spi1_dma_done == 0u)
+        {
+            if ((HAL_GetTick() - start_tick) >= 1000u)
+            {
+                st = HAL_TIMEOUT;
+                break;
+            }
+
+            vTaskDelay(1u);
+        }
+    }
+
     if (st != HAL_OK)
     {
-        LCD_CS_H();
-        lv_display_flush_ready(disp);
+        HAL_SPI_Abort(&hspi1);
     }
+
+    LCD_CS_H();
+    SPI1_MutexGive();
+    lv_display_flush_ready(disp);
 }
 
 void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
 {
     if (hspi == &hspi1)
     {
-        LCD_CS_H();
-        lv_display_flush_ready(s_disp);
+        s_spi1_dma_done = 1u;
     }
 }
 

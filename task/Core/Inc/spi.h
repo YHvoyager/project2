@@ -27,6 +27,8 @@ extern "C" {
 
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
+#include "FreeRTOS.h"
+#include "semphr.h"
 
 /* USER CODE BEGIN Includes */
 
@@ -42,6 +44,10 @@ extern SPI_HandleTypeDef hspi2;
 
 void MX_SPI1_Init(void);
 void MX_SPI2_Init(void);
+
+void SPI1_MutexInit(void);
+BaseType_t SPI1_MutexTake(TickType_t timeout);
+BaseType_t SPI1_MutexGive(void);
 
 /* USER CODE BEGIN Prototypes */
 

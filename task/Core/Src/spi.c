@@ -20,6 +20,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "spi.h"
 #include "LVGL/lcd_cfg.h"   /* LCD_SPI_WRITE_PRESCALER / LCD_SPI_READ_PRESCALER */
+#include "semphr.h"
 
 /* USER CODE BEGIN 0 */
 
@@ -29,6 +30,37 @@ SPI_HandleTypeDef hspi1;
 SPI_HandleTypeDef hspi2;
 DMA_HandleTypeDef hdma_spi1_rx;
 DMA_HandleTypeDef hdma_spi1_tx;
+
+static StaticSemaphore_t spi1_mutex_buffer;
+static SemaphoreHandle_t spi1_mutex;
+
+void SPI1_MutexInit(void)
+{
+  if (spi1_mutex == NULL)
+  {
+    spi1_mutex = xSemaphoreCreateRecursiveMutexStatic(&spi1_mutex_buffer);
+  }
+}
+
+BaseType_t SPI1_MutexTake(TickType_t timeout)
+{
+  if (spi1_mutex == NULL)
+  {
+    return pdFALSE;
+  }
+
+  return xSemaphoreTakeRecursive(spi1_mutex, timeout);
+}
+
+BaseType_t SPI1_MutexGive(void)
+{
+  if (spi1_mutex == NULL)
+  {
+    return pdFALSE;
+  }
+
+  return xSemaphoreGiveRecursive(spi1_mutex);
+}
 
 /* SPI1 init function */
 void MX_SPI1_Init(void)

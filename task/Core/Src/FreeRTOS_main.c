@@ -8,6 +8,8 @@
 #include "Communication/W5500.h"
 #include "APP/APP_LVGL.h"
 #include "Communication/ESP12S.h"
+#include "Communication/W25Q16.h"
+#include "spi.h"
 
 /* 启动任务的配置 */
 #define START_TASK_STACK 256
@@ -59,6 +61,11 @@ void vApplicationGetTimerTaskMemory(StaticTask_t **ppxTimerTaskTCBBuffer,
 //
 void freertos_start(void)
 {
+    /* 所有 HAL 外设初始化完成后再创建 RTOS 对象。
+     * 调度器启动前创建对象可能屏蔽 HAL 时基中断。
+     */
+    SPI1_MutexInit();
+
     // # 1.创建启动任务
     start_task_handle = xTaskCreateStatic((TaskFunction_t)start_task,       // 任务函数地址
                                           (char *)"start_task",             // 任务名称字符串
@@ -123,21 +130,66 @@ void start_task(void *pvParameters)
         (StackType_t *)task1_stack,  // 任务栈的地址  我们创建的任务栈(数组存储)的地址
         (StaticTask_t *)&task1_tcb); // 我们创建的tcb的地址
 
-    /* 删除启动任务自己（启动任务只需要执行一次即可） */
-    vTaskDelete(NULL);
-    /* 退出临界区代码 */
+    /* 完成任务创建后，先恢复中断和调度，再删除启动任务。 */
     taskEXIT_CRITICAL();
+    vTaskDelete(NULL);
 }
 
 //
 // @简介：任务1：LED1 500ms闪烁一次
 //
+/* 调试器可直接观察这些变量，测试结果也会输出到网口日志。 */
+volatile uint32_t w25_test_id;
+volatile HAL_StatusTypeDef w25_test_result;
+volatile uint32_t w25_test_count;
+
 void task1(void *pvParameters)
 {
+    static uint8_t expected[W25Q16_SECTOR_SIZE];
+    static uint8_t readback[W25Q16_SECTOR_SIZE];
+    HAL_StatusTypeDef status;
+    uint32_t i;
 
-    while (1)
+    (void)pvParameters;
+
+    for (i = 0u; i < sizeof(expected); i++)
     {
-        // HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_7); /* PA6 已改作 SPI1_MISO，改用 D3(PA7) */
-        vTaskDelay(2000);
+        expected[i] = (uint8_t)i;
+    }
+
+    printf("[W25 TEST] power-cycle verify at 0x000000\r\n");
+    status = W25_Read(0x000000u, readback, sizeof(readback));
+    w25_test_result = status;
+
+    if (status != HAL_OK)
+    {
+        printf("[W25 TEST] read failed, status=%d\r\n", (int)status);
+    }
+    else
+    {
+        for (i = 0u; i < sizeof(readback); i++)
+        {
+            if (readback[i] != expected[i])
+            {
+                printf("[W25 TEST] power-cycle verify failed at 0x%06lX, expected=0x%02X read=0x%02X\r\n",
+                       (unsigned long)i,
+                       expected[i],
+                       readback[i]);
+                break;
+            }
+        }
+
+        if (i == sizeof(readback))
+        {
+            printf("[W25 TEST] power-cycle verify passed, %lu bytes match\r\n",
+                   (unsigned long)sizeof(readback));
+        }
+    }
+
+    w25_test_count++;
+
+    for (;;)
+    {
+        vTaskDelay(pdMS_TO_TICKS(1000u));
     }
 }

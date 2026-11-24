@@ -487,6 +487,16 @@
               <FilePath>..\Core\Inc\Communication\ESP12S.h</FilePath>
             </File>
             <File>
+              <FileName>W25Q16.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\Communication\W25Q16.c</FilePath>
+            </File>
+            <File>
+              <FileName>W25Q16.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\Communication\W25Q16.h</FilePath>
+            </File>
+            <File>
               <FileName>main.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/Src/main.c</FilePath>
@@ -3139,4 +3149,3 @@
     <files />
   </RTE>
 </Project>
-

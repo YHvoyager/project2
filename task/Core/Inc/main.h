@@ -107,6 +107,8 @@ void Error_Handler(void);
 #define TFT_MOSI_GPIO_Port GPIOB
 #define FIRE_DO1_Pin GPIO_PIN_1
 #define FIRE_DO1_GPIO_Port GPIOE
+#define W25_MISO_Pin       GPIO_PIN_4
+#define W25_MISO_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 
