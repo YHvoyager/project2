@@ -64,9 +64,9 @@ static void TempHumiPoll_Task(void *pvParameters)
             s_th.count++;
             taskEXIT_CRITICAL();
 
-            printf("[TH] Humi: %d.%d %%RH   Temp: %d.%d C\r\n",
-                   regs[0] / 10, regs[0] % 10,   /* 559 → 55.9 */
-                   t_raw / 10, abs(t_raw % 10)); /* -101 → -10.1 */
+            // printf("[TH] Humi: %d.%d %%RH   Temp: %d.%d C\r\n",
+            //        regs[0] / 10, regs[0] % 10,   /* 559 → 55.9 */
+            //        t_raw / 10, abs(t_raw % 10)); /* -101 → -10.1 */
         }
         else
         {

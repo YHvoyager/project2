@@ -1,7 +1,8 @@
 #include "Communication/ESP12S.h"
+#include "ESP_OTA/ESP_OTA.h"
 #include "semphr.h"
 
-#define ESP_RING_SIZE 1024u
+#define ESP_RING_SIZE 4096u
 #define ESP_RING_MASK (ESP_RING_SIZE - 1u)
 
 /* UI 显示环冲：给 TFT 上的串口助手用。
@@ -10,10 +11,25 @@
 #define ESP_UI_RING_SIZE 2048u
 #define ESP_UI_RING_MASK (ESP_UI_RING_SIZE - 1u)
 
-static uint8_t esp_ui_ring[ESP_UI_RING_SIZE];
-static volatile uint16_t esp_ui_head; /* 生产者改 */
-static volatile uint16_t esp_ui_tail; /* 消费者改 */
+#define ESP_WIFI_SSID "XIE_PC"
+#define ESP_WIFI_PASS "12345678"
 
+#define ESP_SRV_IP "192.168.137.1" /* Windows 移动热点里 PC 永远是 .1 */
+#define ESP_SRV_PORT 9000
+
+static uint8_t esp_ui_ring[ESP_UI_RING_SIZE];
+static volatile uint16_t esp_ui_head;  /* 生产者改 */
+static volatile uint16_t esp_ui_tail;  /* 消费者改 */
+static volatile uint8_t s_in_passthru; // 是否进入透传 1=是 0=否
+static volatile uint8_t s_tcp_ok; // 是否建连成功 1=是 0=否
+static volatile uint8_t s_wifi_ok; // 热点是否已连上 1=是 0=否
+static volatile uint8_t s_block_tx;    /* 1 = 封锁上行（退出透传的 +++ 静默窗） */
+static volatile uint8_t s_pt_allow = 1; /* 1 = 允许自动进透传；主动退出后清 0 */
+static uint16_t s_pt_try;         // 进透传的尝试次数（调不通时看它涨了多少）
+
+//
+// @简介：把字符串 s 写入 UI 显示环冲，最多 n 个字节
+//
 static void esp_ui_put(const char *s, uint16_t n)
 {
     uint16_t i;
@@ -37,7 +53,11 @@ static void esp_ui_put(const char *s, uint16_t n)
     taskEXIT_CRITICAL();
 }
 
-/* 把一条发出的内容回显成 "> xxx\r\n"（串口助手惯例） */
+//
+// @简介：把一条发出的内容回显成 "> xxx\r\n"（串口助手惯例）
+// @param s 要回显的字符串
+// @param n 字符串长度
+//
 static void esp_ui_echo_tx(const char *s, uint16_t n)
 {
     esp_ui_put("> ", 2u);
@@ -46,6 +66,12 @@ static void esp_ui_echo_tx(const char *s, uint16_t n)
         esp_ui_put("\r\n", 2u);
 }
 
+//
+// @简介：从 UI 显示环冲取走最多 max 个字节，返回实际取走的字节数
+// @param dst 目标缓冲区
+// @param max 最大取走字节数
+// @return 实际取走的字节数
+//
 uint16_t ESP_UiTake(char *dst, uint16_t max)
 {
     uint16_t n = 0;
@@ -66,12 +92,18 @@ uint16_t ESP_UiTake(char *dst, uint16_t max)
 static StaticSemaphore_t esp_tx_mutex_buf;
 static SemaphoreHandle_t esp_tx_mutex = NULL;
 
+//
+// @简介：获取发送互斥量，阻塞等待直到获取到
+//
 static void esp_tx_lock(void)
 {
     if (esp_tx_mutex != NULL)
         xSemaphoreTake(esp_tx_mutex, portMAX_DELAY);
 }
 
+//
+// @简介：释放发送互斥量
+//
 static void esp_tx_unlock(void)
 {
     if (esp_tx_mutex != NULL)
@@ -118,20 +150,29 @@ void ESP_IdleIsr(void)
 
         if (n)
         {
-            uint16_t used = (uint16_t)(esp_head - esp_tail);
-            uint16_t space = ESP_RING_SIZE - used;
-            uint16_t k = (n <= space) ? n : space; /* 环冲满了就丢新 */
-
-            for (uint16_t i = 0; i < k; i++)
+            /* 无脑搬 n 个字节，再把 tail 顶上来 —— 满的时候【丢旧】不丢新。
+             * 丢新会让上位机看到"发出去没反应"，像卡死；
+             * 丢旧只是数据缺口，OTA 的块级 CRC16 能明确发现并重传，
+             * 比静默卡住好诊断得多。 */
+            for (uint16_t i = 0; i < n; i++)
             {
                 esp_ring[esp_head & ESP_RING_MASK] = esp_dma[(esp_last + i) & ESP_RX_MASK];
                 esp_head++;
             }
 
+            /* 覆盖后有效量超过一圈，把 tail 顶到只剩一圈 */
+            if ((uint16_t)(esp_head - esp_tail) > ESP_RING_SIZE)
+                esp_tail = (uint16_t)(esp_head - ESP_RING_SIZE);
+
             esp_last = pos & ESP_RX_MASK; /* ★ 不管丢没丢，这一句必须执行 */
         }
     }
 }
+
+//
+// @简介：检查是否有未读数据
+// @return 1 = 有；0 = 没有
+//
 uint8_t ESP_RawPending(void)
 {
     return (esp_head != esp_tail) ? 1u : 0u;
@@ -154,6 +195,11 @@ uint16_t ESP_ReadRaw(uint8_t *dst, uint16_t max)
     return n;
 }
 
+//
+// @简介：从环冲取走 1 字节，返回取走的字节
+// @param b 目标字节指针
+// @return 取走的字节
+//
 uint8_t ESP_GetByte(uint8_t *b)
 {
     if (esp_head == esp_tail)
@@ -166,7 +212,7 @@ uint8_t ESP_GetByte(uint8_t *b)
 /* 行拼装缓冲：必须是静态的。
  * 超时时半行要保留到下次调用，否则被丢弃后，下一轮会把两条不相干的内容拼成一行
  * （现象：ESP 启动横幅的 "####" 和第一条 "AT" 粘在一起）。 */
-static char     s_line[128];
+static char s_line[128];
 static uint16_t s_line_len;
 
 //
@@ -179,7 +225,7 @@ static uint16_t s_line_len;
 uint8_t ESP_ReadLine(char *out, uint16_t max, uint32_t timeout_ms)
 {
     uint32_t t0 = HAL_GetTick();
-    uint8_t  c;
+    uint8_t c;
     uint16_t k;
 
     if (out == NULL || max == 0)
@@ -224,28 +270,50 @@ uint8_t ESP_ReadLine(char *out, uint16_t max, uint32_t timeout_ms)
     return 0; /* ★ 超时不清零，半行留给下次 */
 }
 
+//
+// @简介：发送一行（自动补 CR LF）
+// @param cmd 匇令字符串
+// @return 无
+//
 void ESP_SendLine(const char *cmd)
 {
-    char buf[128];
+    char buf[128]; /* 拼装缓冲：cmd + "\r\n" 放在这里一并发 */
     uint16_t n = (uint16_t)strlen(cmd);
 
+    /* ① 截断保护：buf 至少要留 2 字节给 \r\n，留 1 字节给结束符，
+     *    防止超长指令把缓冲写爆 */
     if (n > sizeof(buf) - 3)
         n = sizeof(buf) - 3;
-    memcpy(buf, cmd, n);
+    memcpy(buf, cmd, n); // 复制指令到缓冲区
+
+    /* ② 拼上 AT 指令的行结尾 CRLF（ESP 按 \r\n 判定指令结束） */
     buf[n++] = '\r';
-    buf[n++] = '\n';
+    buf[n++] = '\n'; // 补尾行符
 
-    esp_ui_echo_tx(cmd, (uint16_t)strlen(cmd)); /* 回显到 TFT，不受 128 截断影响 */
+    /* 回显到 TFT 串口助手 —— 用的是原始 cmd 全长，不受上面 128 截断影响 */
+    esp_ui_echo_tx(cmd, (uint16_t)strlen(cmd));
 
+    /* ③ 整行加锁一次发出：防止与 ESP12S_Task 的 AT 心跳并发把字节交错成乱码。
+     *    HAL_UART_Transmit 是阻塞轮询，100ms 内发不完会返回超时。 */
     esp_tx_lock();
-    HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100);
+    HAL_UART_Transmit(&huart3, (uint8_t *)buf, n, 100); // 发送指令
     esp_tx_unlock();
 }
 
-/* 裸发送，一个字节都不加。串口助手的 Send 按钮走这条，后缀由用户点 "\r\n" 自己加。 */
+//
+// @简介：裸发送，后缀由用户点 "\r\n" 自己加
+// @param data 要发送的字节数据
+// @param len 数据长度
+// @return 无
+//
 void ESP_SendRaw(const uint8_t *data, uint16_t len)
 {
     if (data == NULL || len == 0u)
+        return;
+
+    /* 退出透传的静默窗：TFT 上点一次 Send 就会打碎 +++ 的前置静默。
+     * 不拦这里的话，现象是"不点 Send 能退出，点过就退不出来"。 */
+    if (s_block_tx)
         return;
 
     esp_ui_echo_tx((const char *)data, len); /* 末尾不是 \n 时自动补换行，防止两行粘连 */
@@ -259,7 +327,7 @@ void ESP_SendRaw(const uint8_t *data, uint16_t len)
  * 用在：上电等完 ready 之后（清掉启动横幅残留）、波特率切换之后、断线重连之前。 */
 void ESP_Flush(void)
 {
-    esp_tail   = esp_head;
+    esp_tail = esp_head;
     s_line_len = 0;
 }
 
@@ -276,7 +344,7 @@ void ESP_Flush(void)
  *       这样 ESP 无论怎么复位，下一次初始化都能自己救回来。
  * ============================================================ */
 #define ESP_BAUD_DEFAULT 115200u
-#define ESP_BAUD_HIGH    460800u
+#define ESP_BAUD_HIGH 460800u
 
 //
 // @brief 切换 USART3 波特率
@@ -345,6 +413,11 @@ static const char *k_urc[] = {
     "CONNECT",
 };
 
+//
+// @简介：检查是否是主动上报前缀
+// @param line 待检查的字符串
+// @return 1 = 是；0 = 否
+//
 static uint8_t is_urc(const char *line)
 {
     for (uint8_t i = 0; i < sizeof(k_urc) / sizeof(k_urc[0]); i++)
@@ -353,16 +426,26 @@ static uint8_t is_urc(const char *line)
     return 0;
 }
 
+//
+// @简介：发送指令并等待 OK/ERROR
+// @param cmd 匇令字符串
+// @param timeout_ms 超时时间，单位毫秒
+// @return ESP_OK = 成功；ESP_FAIL = 失败；ESP_TIMEOUT = 超时
+//
 esp_ret_t ESP_Cmd(const char *cmd, uint32_t timeout_ms)
 {
-    char line[128];
-    uint32_t t0;
+    char line[128]; /* 应答行缓冲 */
+    uint32_t t0;    /* 超时计时起点（tick） */
 
+    /* ① 发出指令（自动补 CRLF，并回显到 TFT 串口助手） */
     ESP_SendLine(cmd);
-    t0 = HAL_GetTick();
 
+    /* ② 在 timeout_ms 窗口内逐行读取应答，直到拿到 OK/ERROR/FAIL */
+    t0 = HAL_GetTick();
     while ((HAL_GetTick() - t0) < timeout_ms)
     {
+        /* 100ms 内没凑齐一整行：半行被保留在 ESP_ReadLine 内部，
+         * 这里让出 CPU 继续等，下一轮接着拼。 */
         if (!ESP_ReadLine(line, sizeof(line), 100))
         {
             vTaskDelay(pdMS_TO_TICKS(1));
@@ -370,22 +453,46 @@ esp_ret_t ESP_Cmd(const char *cmd, uint32_t timeout_ms)
         }
 
         if (line[0] == '\0')
-            continue; /* 空行：跳过 */
+            continue; /* 空行：跳过（有些 AT 响应前后会带空行） */
+
+        /* 主动上报前缀（ready、+IPD, 等）：不是本指令的应答，
+         * 打印后跳过，不能当成 "unexpected" 打断等待。 */
         if (is_urc(line))
         {
             printf("[URC] %s\r\n", line);
             continue;
-        } // 主动上报前缀：跳过打印
+        }
 
-        if (strcmp(line, "OK") == 0)    { printf("<< OK\r\n");    return ESP_OK; }
-        if (strcmp(line, "ERROR") == 0) { printf("<< ERROR\r\n"); return ESP_FAIL; }
-        if (strcmp(line, "FAIL") == 0)  { printf("<< FAIL\r\n");  return ESP_FAIL; }
+        /* 标准应答判定：命中即返回，无需等满超时 */
+        if (strcmp(line, "OK") == 0)
+        {
+            printf("<< OK\r\n");
+            return ESP_OK;
+        }
+        if (strcmp(line, "ERROR") == 0)
+        {
+            printf("<< ERROR\r\n");
+            return ESP_FAIL;
+        }
+        if (strcmp(line, "FAIL") == 0)
+        {
+            printf("<< FAIL\r\n");
+            return ESP_FAIL;
+        }
 
-        printf("[RX] %s\r\n", line); /* 调试期：其余行打出来 */
+        /* 其余未识别行：调试期全部打印，便于观察异常响应 */
+        printf("[RX] %s\r\n", line);
     }
+
+    /* ③ 整个窗口期内没等到任何标准应答 */
     return ESP_TIMEOUT;
 }
 
+//
+// @简介：等待 ESP 准备好，返回 1 = 已准备；0 = 超时
+// @param timeout_ms 超时时间，单位毫秒
+// @return 1 = 已准备；0 = 超时
+//
 static uint8_t ESP_WaitReady(uint32_t timeout_ms)
 {
     char line[128];
@@ -402,6 +509,252 @@ static uint8_t ESP_WaitReady(uint32_t timeout_ms)
             return 1;
     }
     return 0;
+}
+
+uint8_t ESP_EnterPassthru(void)
+{
+    uint32_t t0;
+    uint8_t c = 0;
+    uint8_t ok = 0;
+    uint8_t b;
+
+    // 1.清理环冲
+    ESP_Flush();
+
+    // 2.发送指令
+    ESP_SendLine("AT+CIPSEND");
+
+    // 3.等待应答
+    t0 = HAL_GetTick();
+    while ((HAL_GetTick() - t0) < 3000)
+    {
+        if (!ESP_GetByte(&c))
+        {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+        if (c == '>')
+        {
+            ok = 1;
+            break;
+        }
+    }
+    s_in_passthru = ok;
+    if (ok)
+        ESP_OTA_Init();   /* 复位拆帧状态，避免上一轮的半帧残留 */
+
+    /* 诊断：成功/失败都留痕。
+     * 失败时把 ESP 剩下的回话按 HEX 打出来 —— 否则"没进透传"这件事
+     * 在日志里完全不可见，只能靠猜。 */
+    s_pt_try++;
+    if (ok)
+    {
+        printf("[PT] try %u -> entered\r\n", s_pt_try);
+    }
+    else
+    {
+        printf("[PT] try %u -> no prompt, resp:", s_pt_try);
+        while (ESP_GetByte(&b))
+            printf(" %02X", b);
+        printf("\r\n");
+    }
+
+    return ok;
+}
+
+uint8_t ESP_ExitPassthru(void)
+{
+    char     line[32];
+    uint32_t t0;
+    uint8_t  ok = 0;
+    uint8_t  b;
+
+    if (!s_in_passthru)
+        return 1;                      /* 本来就不在透传里 */
+
+    /* ① 封锁上行，等 1.1 秒静默 */
+    s_block_tx = 1;
+
+    /* 清掉软件缓冲和行拼装残留。
+     * ESP_Flush 只动内存不动串口，不会破坏静默。
+     * 不清的话，之前某个 URC 的半行会和新读到的 OK 拼成一行，
+     * strcmp(line, "OK") 永远不成立 —— 现象就是"ESP 明明回了 OK，
+     * 但函数判失败"。 */
+    ESP_Flush();
+
+    vTaskDelay(pdMS_TO_TICKS(1100));
+
+    /* ② 发 +++ —— 三个裸字节，绕过 ESP_SendData */
+    esp_tx_lock();
+    /* 打印返回值：HAL_OK(0)= 真的发完了；HAL_TIMEOUT(3)/HAL_ERROR(1) = 没发出去 */
+    printf("[PT] +++ st=%d\r\n",
+           (int)HAL_UART_Transmit(&huart3, (uint8_t *)"+++", 3, 100));
+    esp_tx_unlock();
+
+    /* ③ 再静默 1.1 秒，让 ESP 判完 */
+    vTaskDelay(pdMS_TO_TICKS(1100));
+
+    s_block_tx = 0;
+
+    /* ④ 等 OK。给 3 秒而不是 1.5 秒 ——
+     *    实测这个固件版本的退出确认会比"1 秒静默"晚不少，
+     *    1.5 秒的窗口会漏掉。 */
+    t0 = HAL_GetTick();
+    while ((HAL_GetTick() - t0) < 3000)
+    {
+        if (!ESP_ReadLine(line, sizeof(line), 100))
+        {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+        if (strcmp(line, "OK") == 0) { ok = 1; break; }
+    }
+
+    /* ★ 兜底判定：+++ 的那个 OK 有时会迟到或被吞掉。
+     *   用一条 AT 探一下——回 OK 就说明 ESP 已经是命令模式了，
+     *   功能上等价于"退出成功"，不能因为没抓到那个 OK 就判失败。
+     *   （实测：resp 为空但 probe AT 回 OK，就是这种情况。） */
+    if (!ok)
+    {
+        if (ESP_Cmd("AT", 1500) == ESP_OK)
+        {
+            printf("[PT] +++ ack missing, AT probe ok\r\n");
+            ok = 1;
+        }
+    }
+
+    if (ok)
+    {
+        s_in_passthru = 0;
+        s_pt_allow    = 0;
+
+        /* ★ +++ 只退透传、【不断 TCP】。CIPMODE 还是 1，
+         *   不显式关掉的话，下次 CIPSEND 的行为会不对。 */
+        ESP_Cmd("AT+CIPMODE=0", 2000);
+        printf("[PT] exited\r\n");
+    }
+    else
+    {
+        /* 走到这里说明连 AT 都没响应 —— ESP 真的还卡在透传态。 */
+        printf("[PT] exit failed, resp:");
+        while (ESP_GetByte(&b))
+            printf(" %02X", b);
+        printf("\r\n");
+        printf("[PT] probe AT -> %d\r\n", ESP_Cmd("AT", 1000));
+    }
+
+    return ok;
+}
+
+//
+// @brief 透传态下行通道：原样发送，不补 CRLF、不回显到 TFT
+// @param data 要发给 ESP 的字节（ESP 会原封不动塞进 TCP）
+// @param len  字节数
+// @note  跟 ESP_SendRaw 的区别只有"不回显"——串口助手要看见自己发了什么，
+//        业务通道不需要，而且回显会把 2048 字节的 UI 环冲冲掉。
+//        退出透传时靠 s_block_tx 封锁（见函数内部第一道判断）
+//
+void ESP_SendData(const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0u)
+        return;
+
+    /* 退出透传的静默窗：一个字节上行都会让 +++ 失效 */
+    if (s_block_tx)
+        return;
+
+    esp_tx_lock();
+    HAL_UART_Transmit(&huart3, (uint8_t *)data, len, 200);
+    esp_tx_unlock();
+}
+
+//
+// @简介：把字节从环冲搬出来，交给别人处理
+//
+static void esp_pump_stream(void)
+{
+    uint8_t buf[256];
+    uint16_t n;
+    uint8_t i;
+
+    for (i = 0; i < 8; i++)
+    {
+        n = ESP_ReadRaw(buf, sizeof(buf));
+        if (n == 0u)
+            break;
+
+        /* 现在还没有 OTA：先回环，收到什么发回去 */
+        /* 交给 OTA 拆帧：合法帧（AA 55 ...）→ 收货/写 W25/回 ACK，
+         * 非帧字节直接丢弃。必须走字节流，不能用 ESP_ReadLine。 */
+        ESP_OTA_Feed(buf, n);
+    }
+}
+
+//
+// @brief 接入热点并拿到 IP（STA 模式）
+// @return ESP_OK / ESP_FAIL
+// @note  CWMODE 必须先于 CWJAP：ESP 出厂默认 AP 模式，AP 下 CWJAP 直接回 ERROR，
+//        而且只回 "ERROR"，看不出是模式问题。
+//
+esp_ret_t ESP_ConnectWifi(void)
+{
+    char cmd[128]; // 指令缓冲区
+
+    ESP_Flush(); // 清理环冲
+
+    // 2.切换STA
+    if (ESP_Cmd("AT+CWMODE=1", 3000) != ESP_OK)
+    {
+        printf("[ESP] CWMODE=1 failed\r\n");
+        return ESP_FAIL;
+    }
+
+    // 3.接入热点
+    snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", ESP_WIFI_SSID, ESP_WIFI_PASS);
+    if (ESP_Cmd(cmd, 20000) != ESP_OK)
+    {
+        printf("[ESP] CWJAP failed\r\n");
+        return ESP_FAIL;
+    }
+
+    /* ④ 查 IP，只打印不判断 */
+    ESP_Cmd("AT+CIPSTA?", 2000);
+
+    return ESP_OK;
+}
+
+//
+// @brief 建立到 PC 的 TCP 连接
+// @return ESP_OK / ESP_FAIL
+//
+esp_ret_t esp_open_tcp(void)
+{
+    char cmd[96]; // 指令缓冲区
+
+    /* ① 单连接。多连接模式下每条 CIPSEND 都要带 link id，OTA 用不上 */
+    if (ESP_Cmd("AT+CIPMUX=0", 2000) != ESP_OK) // AT+CIPMUX=0 单连接模式
+    {
+        printf("[ESP] CIPMUX failed\r\n");
+        return ESP_FAIL;
+    }
+
+    /* ② ★ 透传模式必须在 CIPSTART 之前设。
+     *    建连之后再改，固件只回一个 ERROR，看不出是顺序问题。 */
+    if (ESP_Cmd("AT+CIPMODE=1", 2000) != ESP_OK) // AT+CIPMODE=1 透传模式
+    {
+        printf("[ESP] CIPMODE failed\r\n");
+        return ESP_FAIL;
+    }
+
+    /* ③ 建连 */
+    snprintf(cmd, sizeof(cmd), "AT+CIPSTART=\"TCP\",\"%s\",%d", ESP_SRV_IP, ESP_SRV_PORT);
+    if (ESP_Cmd(cmd, 10000) != ESP_OK)
+    {
+        printf("[ESP] CIPSTART failed\r\n");
+        return ESP_FAIL;
+    }
+
+    return ESP_OK;
 }
 
 /* 启动ESP12S任务的配置 */
@@ -432,13 +785,18 @@ BaseType_t ESP12S_TaskCreate(void)
  * 否则手动发的指令若在 ESP_Cmd 的 1 秒窗口外回来，TFT 上就一直不显示。 */
 static void esp_drain(uint16_t max_lines)
 {
-    char line[128];
+    char line[128]; /* 行缓冲，用于取出并丢弃/打印 */
 
+    /* 最多收 max_lines 行，防止某轮把 CPU 全占死 */
     while (max_lines-- > 0u)
     {
+        /* ESP_ReadLine 只等 5ms：有整行返回 1；5ms 没整行就收工，
+         * 避免在忙碌循环里空转，把时间还给别的任务 */
         if (!ESP_ReadLine(line, sizeof(line), 5))
-            break; /* 5ms 没整行就收工，别在这儿空转 */
+            break;
 
+        /* 拿到完整行：非空就打印，空行直接丢弃。
+         * （ESP_ReadLine 拿完整行时已自动镜像到 TFT UI，这里只是顺带打印） */
         if (line[0] != '\0')
             printf("[RX] %s\r\n", line);
     }
@@ -467,24 +825,75 @@ static void ESP12S_Task(void *pv)
     ESP_Cmd("ATE0", 1000); /* 关回显，之后日志里只有 ESP 的响应，干净 */
 
     /* 提速到 460800。失败会自动退回 115200 并打印原因，不影响后续。 */
+    /* 提速到 460800。失败会自动退回 115200 并打印原因，不影响后续。 */
     ESP_TryHighBaud();
 
-    printf("[CMD] GMR  -> %d\r\n", ESP_Cmd("AT+GMR", 2000)); /* 打一次版本信息 */
+    // printf("[CMD] GMR  -> %d\r\n", ESP_Cmd("AT+GMR", 2000)); /* 打一次版本信息 */
 
-    /* ================= 临时测试循环 =================
-     * 下一步会替换成：CWMODE → CWJAP → MQTTUSERCFG → MQTTCONN → 循环 PUB
+    /* ================= 链路主循环 =================
+     * 两条路：
+     *   透传态 → 10ms 快循环，只搬数据，不碰 AT
+     *   其他   → 30×100ms 慢循环，排空 AT 响应 + 推进链路状态
      *
-     * 心跳周期拆成 30 片 100ms，片与片之间排空接收缓冲：
-     * TFT 上的 receive 区因此是实时的（最迟 100ms），
-     * 而不是"每 3 秒才批量刷一次"。 */
+     * 慢循环为什么要切 30 片：TFT 的串口助手靠 esp_drain 喂数据，
+     * 一睡 3 秒会让 receive 区整段空白。 */
     while (1)
     {
+        if (s_in_passthru)
+        {
+            esp_pump_stream();
+            vTaskDelay(pdMS_TO_TICKS(10)); /* ★ 透传态快节奏 */
+            continue;
+        }
+
         for (uint8_t i = 0; i < 30u; i++)
         {
-            esp_drain(8); /* 每次最多处理 8 行，防止大流量时霸占 CPU */
+            esp_drain(8);
             vTaskDelay(pdMS_TO_TICKS(100));
         }
 
-        // printf("[CMD] AT   -> %d\r\n", ESP_Cmd("AT", 1000));
+        /* 链路推进：WiFi → TCP → 透传，逐级递进 */
+        if (!s_wifi_ok)
+        {
+            if (ESP_ConnectWifi() == ESP_OK)
+            {
+                s_wifi_ok = 1;
+                printf("[NET] wifi ok\r\n");
+            }
+            else
+            {
+                printf("[NET] wifi fail, retry\r\n");
+                vTaskDelay(pdMS_TO_TICKS(5000));
+            }
+        }
+        else if (!s_tcp_ok)
+        {
+            if (esp_open_tcp() == ESP_OK)
+            {
+                s_tcp_ok = 1;
+                printf("[NET] link up\r\n");
+
+                /* ★ 立刻进透传，不能等下一轮慢循环。
+                 * CIPMODE=1 是在 CIPSTART【之前】设的，所以从连上那一刻起，
+                 * ESP 就已经把 TCP 数据当裸字节往串口吐了（没有 +IPD 头）。
+                 * 如果等下一轮的 3 秒 for 循环，这段时间收到的数据会被
+                 * esp_drain 当成 AT 响应读走并丢弃 —— 现象是"发了没回"，
+                 * 而且重发几次后又莫名其妙能收到。 */
+                ESP_EnterPassthru();
+            }
+            else
+            {
+                printf("[NET] tcp fail\r\n");
+                vTaskDelay(pdMS_TO_TICKS(5000));
+            }
+        }
+        else if (!s_in_passthru)
+        {
+            /* ★ s_pt_allow = 0 表示"已经主动退出过透传，停在命令模式等指令"。
+             *   没有这个开关，ESP_ExitPassthru() 里把 s_in_passthru 清 0 之后，
+             *   3 秒内又会被这里重新送进透传 —— 退一次进一次，无限循环。 */
+            if (s_pt_allow)
+                ESP_EnterPassthru();   /* 内部会写 s_in_passthru */
+        }
     }
 }
