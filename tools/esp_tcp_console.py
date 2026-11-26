@@ -44,6 +44,8 @@ OTA_SYNC2 = 0x55
 OTA_CMD_START = 0x01
 OTA_CMD_DATA = 0x02
 OTA_CMD_END = 0x03
+OTA_CMD_HEARTBEAT = 0x7F
+OTA_HEARTBEAT_ACK = 0x7E
 OTA_ACK = 0x06
 OTA_NAK = 0x15
 OTA_SEQ_CTRL = 0xFFFF
@@ -105,6 +107,7 @@ class App:
         self.client = None              # 已连接的 socket
         self.listening = False
         self.thread = None
+        self.send_lock = threading.Lock()
 
         self.rx_total = 0
         self.tx_total = 0
@@ -117,6 +120,7 @@ class App:
         # ---- OTA 状态 ----
         self.ota_mode = False           # True 时接收线程把数据丢进 ack_q，不当普通数据显示
         self.ack_q = queue.Queue()
+        self.rx_filter_buf = bytearray()
         self.fw_path = None
         self.ota_busy = False
 
@@ -298,20 +302,33 @@ class App:
             conn.settimeout(0.5)
             self.client = conn
             self.q.put(("status", "已连接  %s:%d" % (addr[0], addr[1])))
+            next_heartbeat = time.monotonic() + 2.0
 
             while self.listening:
                 try:
                     data = conn.recv(4096)
                 except socket.timeout:
-                    continue
+                    data = None
                 except OSError:
                     break
-                if not data:
+
+                if data == b"":
                     break
-                if self.ota_mode:
-                    self.ack_q.put(data)   # OTA 期间收到的字节是 ACK/NAK，不当数据显示
-                else:
-                    self.q.put(("rx", data))
+                if data:
+                    if self.ota_mode:
+                        self.ack_q.put(data)   # OTA 期间收到的字节是 ACK/NAK，不当数据显示
+                    else:
+                        visible = self._without_heartbeat_ack(data)
+                        if visible:
+                            self.q.put(("rx", visible))
+
+                if time.monotonic() >= next_heartbeat:
+                    try:
+                        self._send_socket(conn, self._make_frame(
+                            OTA_CMD_HEARTBEAT, OTA_SEQ_CTRL, b""))
+                    except OSError:
+                        break
+                    next_heartbeat = time.monotonic() + 2.0
 
             try:
                 conn.close()
@@ -344,7 +361,7 @@ class App:
             return
 
         try:
-            self.client.sendall(data)
+            self._send_socket(self.client, data)
         except OSError as e:
             messagebox.showerror("发送失败", "连接已断：%s" % e)
             return
@@ -441,11 +458,36 @@ class App:
             self.q.put(("ota_msg", "块 %d 第 %d 次重试" % (seq, attempt + 1)))
         return False
 
-    def _send_frame(self, cmd, seq, payload):
+    @staticmethod
+    def _make_frame(cmd, seq, payload):
         body = struct.pack("<BHH", cmd, seq, len(payload)) + payload
-        frame = b"\xAA\x55" + body + struct.pack("<H", _crc16(body))
-        self.client.sendall(frame)
-        self.tx_total += len(frame)
+        return b"\xAA\x55" + body + struct.pack("<H", _crc16(body))
+
+    def _without_heartbeat_ack(self, data):
+        self.rx_filter_buf.extend(data)
+        heartbeat_ack = b"\xAA\x55\x7E\xFF\xFF\x00\x00"
+        while True:
+            index = self.rx_filter_buf.find(heartbeat_ack)
+            if index >= 0 and len(self.rx_filter_buf) >= index + 9:
+                del self.rx_filter_buf[index:index + 9]
+                continue
+
+            keep = 0
+            for size in range(1, min(len(heartbeat_ack), len(self.rx_filter_buf) + 1)):
+                if self.rx_filter_buf.endswith(heartbeat_ack[:size]):
+                    keep = size
+            visible_len = len(self.rx_filter_buf) - keep
+            visible = bytes(self.rx_filter_buf[:visible_len])
+            del self.rx_filter_buf[:visible_len]
+            return visible
+
+    def _send_socket(self, conn, data):
+        with self.send_lock:
+            conn.sendall(data)
+        self.tx_total += len(data)
+
+    def _send_frame(self, cmd, seq, payload):
+        self._send_socket(self.client, self._make_frame(cmd, seq, payload))
 
     def _wait_ack(self, seq, timeout):
         """在 ack_q 里等 seq 对应的 ACK。收到 NAK 直接抛 OtaError。"""
@@ -457,6 +499,17 @@ class App:
             except queue.Empty:
                 continue
             while len(buf) >= 3:
+                if buf[0] == OTA_SYNC1:
+                    if len(buf) < 2:
+                        break
+                    if buf[1] == OTA_SYNC2:
+                        if len(buf) < 9:
+                            break
+                        if buf[2:7] == b"\x7E\xFF\xFF\x00\x00":
+                            buf = buf[9:]
+                            continue
+                    buf = buf[1:]
+                    continue
                 if buf[0] == OTA_ACK:
                     rseq = buf[1] | (buf[2] << 8)
                     buf = buf[3:]

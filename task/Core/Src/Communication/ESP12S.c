@@ -16,6 +16,7 @@
 
 #define ESP_SRV_IP "192.168.137.1" /* Windows 移动热点里 PC 永远是 .1 */
 #define ESP_SRV_PORT 9000
+#define ESP_HEARTBEAT_TIMEOUT_MS 6000u
 
 static uint8_t esp_ui_ring[ESP_UI_RING_SIZE];
 static volatile uint16_t esp_ui_head;  /* 生产者改 */
@@ -278,7 +279,12 @@ uint8_t ESP_ReadLine(char *out, uint16_t max, uint32_t timeout_ms)
 void ESP_SendLine(const char *cmd)
 {
     char buf[128]; /* 拼装缓冲：cmd + "\r\n" 放在这里一并发 */
-    uint16_t n = (uint16_t)strlen(cmd);
+    uint16_t n;
+
+    if (cmd == NULL || s_block_tx)
+        return;
+
+    n = (uint16_t)strlen(cmd);
 
     /* ① 截断保护：buf 至少要留 2 字节给 \r\n，留 1 字节给结束符，
      *    防止超长指令把缓冲写爆 */
@@ -627,6 +633,7 @@ uint8_t ESP_ExitPassthru(void)
     {
         s_in_passthru = 0;
         s_pt_allow    = 0;
+        ESP_OTA_Abort(); // 退出 OTA 状态
 
         /* ★ +++ 只退透传、【不断 TCP】。CIPMODE 还是 1，
          *   不显式关掉的话，下次 CIPSEND 的行为会不对。 */
@@ -683,11 +690,54 @@ static void esp_pump_stream(void)
         if (n == 0u)
             break;
 
+        /* 设备端收到心跳后会立即回 ACK。上位机每 2 秒发送一次，
+         * 超过 6 秒未收到心跳时，说明 TCP 连接已经失效。 */
+        /* 先喂完整数据，再由任务循环检查超时，避免在拆帧过程中重置状态。 */
+
         /* 现在还没有 OTA：先回环，收到什么发回去 */
         /* 交给 OTA 拆帧：合法帧（AA 55 ...）→ 收货/写 W25/回 ACK，
          * 非帧字节直接丢弃。必须走字节流，不能用 ESP_ReadLine。 */
         ESP_OTA_Feed(buf, n);
     }
+}
+
+static void esp_hard_reset(void)
+{
+    printf("[NET] ESP hard reset\r\n");
+    s_block_tx = 1u;
+    HAL_UART_DMAStop(&huart3);
+    HAL_GPIO_WritePin(ESP12F_RST_GPIO_Port, ESP12F_RST_Pin, GPIO_PIN_RESET);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    HAL_GPIO_WritePin(ESP12F_RST_GPIO_Port, ESP12F_RST_Pin, GPIO_PIN_SET);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_set_baud(ESP_BAUD_DEFAULT);
+    s_block_tx = 0u;
+    ESP_Init();
+    ESP_Flush();
+}
+
+static void esp_handle_passthru_timeout(void)
+{
+    if (!ESP_OTA_HeartbeatExpired(HAL_GetTick(), ESP_HEARTBEAT_TIMEOUT_MS))
+        return;
+
+    printf("[NET] heartbeat timeout, reconnect\r\n");
+    ESP_OTA_Abort();
+
+    if (ESP_ExitPassthru())
+    {
+        ESP_Cmd("AT+CIPCLOSE", 2000);
+    }
+    else
+    {
+        esp_hard_reset();
+        s_wifi_ok = 0u;
+    }
+
+    s_in_passthru = 0u;
+    s_tcp_ok = 0u;
+    s_pt_allow = 1u;
+    printf("[NET] link reset, retry network\r\n");
 }
 
 //
@@ -758,7 +808,7 @@ esp_ret_t esp_open_tcp(void)
 }
 
 /* 启动ESP12S任务的配置 */
-#define ESP12S_TASK_STACK 512
+#define ESP12S_TASK_STACK 1024
 #define ESP12S_TASK_PRIORITY 3
 TaskHandle_t ESP12S_Task_handle;
 StackType_t ESP12S_Task_task_stack[ESP12S_TASK_STACK]; // 静态任务的任务栈以数组存储
@@ -842,6 +892,7 @@ static void ESP12S_Task(void *pv)
         if (s_in_passthru)
         {
             esp_pump_stream();
+            esp_handle_passthru_timeout();
             vTaskDelay(pdMS_TO_TICKS(10)); /* ★ 透传态快节奏 */
             continue;
         }

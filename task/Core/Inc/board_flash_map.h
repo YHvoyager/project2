@@ -7,7 +7,7 @@
   *          分账一变，全工程跟着变；写死的地方会静默失效，这是最恶心的一类 bug。
   *
   *          分区依据：
-  *            · 内部 Flash  : 本文件第 1 节（Bootloader 32KB + App 480KB）
+  *            · 内部 Flash  : 本文件第 1 节（Bootloader 16KB + App 496KB）
   *            · W25Q16      : docs/ESP12S-WiFi-OTA实现路线.md（2026-11-23 定案，整片 2MB 给 OTA）
   *
   * @note    本文件只有宏和常量，没有代码逻辑。
@@ -39,7 +39,7 @@ extern "C" {
 /*
  *  Sector 起始        大小    归属
  *  S0  0x08000000     16K     Bootloader
- *  S1  0x08004000     16K     Bootloader
+ *  S1  0x08004000     16K     App
  *  S2  0x08008000     16K     App
  *  S3  0x0800C000     16K     App
  *  S4  0x08010000     64K     App
@@ -48,10 +48,10 @@ extern "C" {
  *  S7  0x08040000    128K     App
  */
 #define MCU_BOOT_BASE           0x08000000u
-#define MCU_BOOT_SIZE           (32u  * 1024u)          /* S0+S1 */
+#define MCU_BOOT_SIZE           (16u  * 1024u)          /* S0 */
 
-#define MCU_APP_BASE            0x08008000u             /* S2 起点，正好扇区边界 */
-#define MCU_APP_SIZE            (480u * 1024u)          /* S2..S7 */
+#define MCU_APP_BASE            0x08004000u             /* S1 起点，正好扇区边界 */
+#define MCU_APP_SIZE            (496u * 1024u)          /* S1..S7 */
 
 /* App 侧要同步改的两处（漏了就是"烧进去不跑"）：
  *   ① Keil → Options → Target → IROM1 Start = MCU_APP_BASE，Size = MCU_APP_SIZE

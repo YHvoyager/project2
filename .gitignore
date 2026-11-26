@@ -37,3 +37,19 @@ _backup_*/
 # ===== 编辑器/手工备份 =====
 *.bak
 *.bak*
+
+# ===== 工具 / 外部资料（不纳入版本库） =====
+.opencode/
+.zcode/
+books/
+downloads/
+_pcb_review/
+/*.pdf
+/*.xlsx
+/*.zip
+
+# ===== Keil 各 target 的编译中间产物目录 =====
+task/MDK-ARM/Bootloader/
+task/MDK-ARM/build_*.log
+task/MDK-ARM/flash.log
+task/MDK-ARM/stlink_*.log
