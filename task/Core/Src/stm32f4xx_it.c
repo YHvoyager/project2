@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "FreeRTOS.h"
 #include "task.h"
+#include "Communication/ESP12S.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -59,6 +60,7 @@ extern void xPortSysTickHandler(void);
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
+extern SD_HandleTypeDef hsd;
 extern DMA_HandleTypeDef hdma_spi1_rx;
 extern DMA_HandleTypeDef hdma_spi1_tx;
 extern SPI_HandleTypeDef hspi1;
@@ -324,10 +326,29 @@ void USART3_IRQHandler(void)
 
   /* USER CODE END USART3_IRQn 0 */
   HAL_UART_IRQHandler(&huart3);
-  ESP_IdleIsr();
   /* USER CODE BEGIN USART3_IRQn 1 */
-
+  /* ★ 这一句必须在 USER CODE 区里，不能写在生成区。
+   * 2026-11-27 CubeMX Generate Code 把它抹掉过一次，症状是：
+   *   ESP 一个字节都收不到 -> AT 指令全部超时 -> ESP/OTA 整条链路哑掉，
+   *   而屏幕上完全看不出来，很容易误判成"卡在别的初始化"。
+   * 它读 USART3 的 DMA NDTR 把收到的字节搬进环形缓冲，缺了这步 DMA 收的数据
+   * 永远停在内存里没人搬。 */
+  ESP_IdleIsr();
   /* USER CODE END USART3_IRQn 1 */
+}
+
+/**
+  * @brief This function handles SDIO global interrupt.
+  */
+void SDIO_IRQHandler(void)
+{
+  /* USER CODE BEGIN SDIO_IRQn 0 */
+
+  /* USER CODE END SDIO_IRQn 0 */
+  HAL_SD_IRQHandler(&hsd);
+  /* USER CODE BEGIN SDIO_IRQn 1 */
+
+  /* USER CODE END SDIO_IRQn 1 */
 }
 
 /**

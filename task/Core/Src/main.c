@@ -20,6 +20,8 @@
 #include "main.h"
 #include "adc.h"
 #include "dma.h"
+#include "fatfs.h"
+#include "sdio.h"
 #include "spi.h"
 #include "usart.h"
 #include "usb_otg.h"
@@ -33,6 +35,7 @@
 #include "Communication/RS485.h"
 #include "LVGL/LCD.h"
 #include "board_flash_map.h"   /* MCU_APP_BASE：App 向量表基址（唯一真相源） */
+#include "APP/APP_SDTest.h"    /* SD_FEATURE_ENABLE：SD 卡功能总开关 */
 
 /* 1 = 上电先整屏填红 600ms 再起 LVGL；0 = 跳过。
  * 排查黑屏用：看到红说明屏/SPI/初始化都通，问题在 LVGL 那侧。平时设 0。 */
@@ -117,7 +120,14 @@ int main(void)
   MX_USB_OTG_FS_PCD_Init();
   MX_ADC1_Init();
   MX_USART6_UART_Init();
+  /* SD 相关初始化不在这里做 —— 见下方 USER CODE BEGIN 2 的受控调用。
+   * 原因：CubeMX 会把这两行插在 LCD_Init / RS485_Init 之前，一旦 SD 卡或
+   * SDIO 引脚有问题，整机在屏幕还没初始化时就停住，串口一个字都出不来，
+   * 现场只能看到"黑屏"，完全无法定位。可选外设必须放在主功能之后。 */
+  // MX_SDIO_SD_Init();
+  // MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
+
   RS485_Init();
 
   Delay_Init(); /* ★ 必须在 LCD_Init 之前，否则 DWT 没使能 → Delay_Us 死循环 */
@@ -133,6 +143,17 @@ int main(void)
 
   /* ↓↓↓ W5500 初始化：你自己在 W5500.c 里实现后在这里调用 ↓↓↓ */
   /* W5500_Init(); */
+
+#if SD_FEATURE_ENABLE
+  /* SD 放在所有主功能之后初始化：屏幕、串口、RS485 都已经就位，
+   * 万一下面这条路出问题，至少能看到日志知道卡在哪，而不是黑屏。
+   * 顺序不能反：MX_SDIO_SD_Init 先填 hsd 结构体，
+   * FATFS_LinkDriver 再把 SD_Driver 挂到 SDPath 上。 */
+  printf("[SD] SDIO+FATFS init begin\r\n");
+  MX_SDIO_SD_Init();
+  MX_FATFS_Init();
+  printf("[SD] SDIO+FATFS init done (真正初始化卡要等 f_mount)\r\n");
+#endif
 
   /* 启动 FreeRTOS：内部会创建启动任务并调用 vTaskStartScheduler()，
      调度器一旦跑起来就不会再返回这里 */
@@ -225,16 +246,50 @@ void vApplicationTickHook(void)
   /* 目前留空。 */
 }
 
+/* ------------------------------------------------------------------
+ * 故障现场输出：不依赖 printf / heap / 中断，直接轮询 UART1。
+ *
+ * 为什么不能直接 printf：
+ *   栈溢出钩子被调用时，任务的栈已经越界，newlib 的 printf 要几百字节栈，
+ *   再压一次就是二次 HardFault，串口还是什么都出不来。
+ *   HAL_UART_Transmit 是轮询发送，只用几个局部变量，是这里唯一能用的手段。
+ * ------------------------------------------------------------------ */
+static void Fault_UartPuts(const char *s)
+{
+  uint16_t n = 0u;
+
+  if (s == NULL)
+  {
+    return;
+  }
+
+  while (s[n] != '\0')
+  {
+    n++;
+  }
+
+  if (n > 0u)
+  {
+    (void)HAL_UART_Transmit(&huart1, (uint8_t *)s, n, 200u);
+  }
+}
+
 /* 栈溢出钩子：configCHECK_FOR_STACK_OVERFLOW = 2 时，
    任务切换过程中检测到栈越界就会进入这里。
-   参数 pxTask 是越界任务的句柄，pcTaskName 是它的名字。 */
+   参数 pxTask 是越界任务的句柄，pcTaskName 是它的名字。
+
+   ★ 2026-11-27 修正：原来这里只有 taskDISABLE_INTERRUPTS() + for(;;)，
+     结果"加 SD 后上电卡住"时串口一个字都没有，只能靠猜（当时误判成
+     SD 初始化卡死，实际是 SDTest 任务 2KB 栈溢出）。
+     现在先把任务名打出去，再关中断停机 —— 卡住也能一眼看出是谁。 */
 void vApplicationStackOverflowHook(TaskHandle_t pxTask, char *pcTaskName)
 {
   (void)pxTask;
-  (void)pcTaskName;
 
-  /* 停在这里，用调试器看 pcTaskName 就能知道是哪个任务栈给小了。
-     实际产品里应在这里复位或点亮故障灯。 */
+  Fault_UartPuts("\r\n!! STACK OVERFLOW: ");
+  Fault_UartPuts(pcTaskName);
+  Fault_UartPuts(" !!\r\n");
+
   taskDISABLE_INTERRUPTS();
   for (;;)
   {
@@ -242,9 +297,12 @@ void vApplicationStackOverflowHook(TaskHandle_t pxTask, char *pcTaskName)
 }
 
 /* 内存申请失败钩子：pvPortMalloc 返回 NULL 时调用。
-   最常见的原因是 heap_4.c 里 ucHeap 数组开小了（configTOTAL_HEAP_SIZE）。 */
+   最常见的原因是 heap_4.c 里 ucHeap 数组开小了（configTOTAL_HEAP_SIZE，
+   本工程只有 8KB）。 */
 void vApplicationMallocFailedHook(void)
 {
+  Fault_UartPuts("\r\n!! MALLOC FAILED (heap 8KB) !!\r\n");
+
   taskDISABLE_INTERRUPTS();
   for (;;)
   {

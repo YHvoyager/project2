@@ -280,7 +280,7 @@ uint8_t W5500_TcpOpen(uint8_t sn, uint16_t port)
 
 /* 启动W5500任务的配置 */
 #define W5500_TASK_STACK 512
-#define W5500_TASK_PRIORITY 3
+#define W5500_TASK_PRIORITY 4
 TaskHandle_t W5500_Task_handle;
 StackType_t W5500_Task_task_stack[W5500_TASK_STACK]; // 静态任务的任务栈以数组存储
 StaticTask_t W5500_Task_tcb;                         // 静态任务的TCB结构体类型

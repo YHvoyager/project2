@@ -19,8 +19,13 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "spi.h"
-#include "LVGL/lcd_cfg.h"   /* LCD_SPI_WRITE_PRESCALER / LCD_SPI_READ_PRESCALER */
-#include "semphr.h"
+
+/* USER CODE BEGIN Includes */
+/* 显示速率唯一来源。必须放在 USER CODE 区：
+ * 2026-11-27 CubeMX Generate Code 把写在生成区的这句删掉过一次，
+ * 同时把下面的 BaudRatePrescaler 还原成固定分频，屏幕速率就和 lcd_cfg.h 脱钩了。 */
+#include "LVGL/lcd_cfg.h"
+/* USER CODE END Includes */
 
 /* USER CODE BEGIN 0 */
 
@@ -30,37 +35,6 @@ SPI_HandleTypeDef hspi1;
 SPI_HandleTypeDef hspi2;
 DMA_HandleTypeDef hdma_spi1_rx;
 DMA_HandleTypeDef hdma_spi1_tx;
-
-static StaticSemaphore_t spi1_mutex_buffer;
-static SemaphoreHandle_t spi1_mutex;
-
-void SPI1_MutexInit(void)
-{
-  if (spi1_mutex == NULL)
-  {
-    spi1_mutex = xSemaphoreCreateRecursiveMutexStatic(&spi1_mutex_buffer);
-  }
-}
-
-BaseType_t SPI1_MutexTake(TickType_t timeout)
-{
-  if (spi1_mutex == NULL)
-  {
-    return pdFALSE;
-  }
-
-  return xSemaphoreTakeRecursive(spi1_mutex, timeout);
-}
-
-BaseType_t SPI1_MutexGive(void)
-{
-  if (spi1_mutex == NULL)
-  {
-    return pdFALSE;
-  }
-
-  return xSemaphoreGiveRecursive(spi1_mutex);
-}
 
 /* SPI1 init function */
 void MX_SPI1_Init(void)
@@ -80,8 +54,6 @@ void MX_SPI1_Init(void)
   hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
   hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
   hspi1.Init.NSS = SPI_NSS_SOFT;
-  /* 写屏速率由 LVGL/lcd_cfg.h 的 LCD_SPI_WRITE_PRESCALER 决定，
-   * 这里和 LCD_SetSpeed(1) 共用同一个宏，别在这儿写死。 */
   hspi1.Init.BaudRatePrescaler = LCD_SPI_WRITE_PRESCALER;
   hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
   hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
@@ -295,6 +267,55 @@ void HAL_SPI_MspDeInit(SPI_HandleTypeDef* spiHandle)
 }
 
 /* USER CODE BEGIN 1 */
+/* ------------------------------------------------------------------
+ * SPI1 总线互斥量实现
+ *
+ * 为什么用"递归"互斥量而不是普通二值信号量：
+ *   xSemaphoreTakeRecursive 允许【同一个任务】重复获取，内部有计数。
+ *   如果上层函数已经 Take，它调用的下层函数又 Take 一次，普通互斥量
+ *   会直接死锁（自己等自己）；递归互斥量只是把计数加到 2，Give 两次
+ *   才真正释放。W25Q16 驱动里 Select/Deselect 和读写函数容易嵌套，
+ *   用递归版最省心。它同样带优先级继承，不会导致优先级翻转。
+ *
+ * 为什么用静态创建：
+ *   本工程 configSUPPORT_STATIC_ALLOCATION = 1，任务全是 xTaskCreateStatic，
+ *   互斥量也用静态版，不占那 8KB 堆，行为可预测。
+ * ------------------------------------------------------------------ */
+static StaticSemaphore_t s_spi1_mutex_buf;
+static SemaphoreHandle_t  s_spi1_mutex = NULL;
 
+void SPI1_MutexInit(void)
+{
+    if (s_spi1_mutex == NULL)
+    {
+        s_spi1_mutex = xSemaphoreCreateRecursiveMutexStatic(&s_spi1_mutex_buf);
+    }
+}
+
+BaseType_t SPI1_MutexTake(TickType_t timeout)
+{
+    /* 兜底：万一忘了调 SPI1_MutexInit，这里惰性建一次，
+     * 避免开机第一帧就返回 pdFALSE 导致屏幕一直不刷 */
+    if (s_spi1_mutex == NULL)
+    {
+        SPI1_MutexInit();
+        if (s_spi1_mutex == NULL)
+        {
+            return pdFALSE;
+        }
+    }
+
+    return (xSemaphoreTakeRecursive(s_spi1_mutex, timeout) == pdTRUE) ? pdTRUE : pdFALSE;
+}
+
+BaseType_t SPI1_MutexGive(void)
+{
+    if (s_spi1_mutex == NULL)
+    {
+        return pdFALSE;
+    }
+
+    return (xSemaphoreGiveRecursive(s_spi1_mutex) == pdTRUE) ? pdTRUE : pdFALSE;
+}
 /* USER CODE END 1 */
 

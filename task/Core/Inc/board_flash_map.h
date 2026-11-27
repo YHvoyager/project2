@@ -8,7 +8,7 @@
   *
   *          分区依据：
   *            · 内部 Flash  : 本文件第 1 节（Bootloader 16KB + App 496KB）
-  *            · W25Q16      : docs/ESP12S-WiFi-OTA实现路线.md（2026-11-23 定案，整片 2MB 给 OTA）
+  *            · W25Q16      : docs/OTA-全链路技术文档.md（整片 2MB 给 OTA）
   *
   * @note    本文件只有宏和常量，没有代码逻辑。
   *          驱动仍要自己写：W25_ReadID / W25_PageWrite / W25_SectorErase / W25_Read

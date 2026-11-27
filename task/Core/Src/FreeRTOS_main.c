@@ -15,6 +15,7 @@
 #include "Boot/fw_header.h"
 #include "Utils/FwHeader.h"
 #include "board_flash_map.h"
+#include "APP/APP_SDTest.h"
 
 /* 启动任务的配置 */
 #define START_TASK_STACK 256
@@ -125,6 +126,12 @@ void start_task(void *pvParameters)
         printf("[ESP] task create success\r\n");
     else
         printf("[ESP] task create fail\r\n");
+#if SD_FEATURE_ENABLE
+    if (SDTest_TaskCreate() == pdPASS)
+        printf("[SD] task create success\r\n");
+    else
+        printf("[SD] task create fail\r\n");
+#endif
 
     task1_handle = xTaskCreateStatic(
         (TaskFunction_t)task1,
