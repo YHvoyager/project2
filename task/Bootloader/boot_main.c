@@ -1,14 +1,90 @@
 #include <stdint.h>
 #include "stm32f4xx.h"
+#include "board_flash_map.h" /* MCU_APP_BASE / MCU_APP_SIZE：分区唯一真相源 */
+#include "boot_ota.h"        /* OTA 结果码 + 自测开关 */
 
-#define APP_BASE 0x08004000U      // 应用程序基地址
-#define APP_FLASH_END 0x08080000U // 应用程序Flash结束地址
-#define SRAM_BASE 0x20000000U     // SRAM基地址
-#define SRAM_END 0x20020000U      // SRAM结束地址
+/* 内部 Flash 擦写自测开关（已验过，关掉，免得每次上电白擦 1.4 秒） */
+#define BOOT_FLASH_TEST 0
+
+/* W25Q16 写能力自测（已验过，建议关掉）：
+ * 它擦的是 0x1FF000（备份区里，现在没用），误开也不会毁东西，
+ * 但没必要每次上电都擦一遍 W25Q16。 */
+#define BOOT_W25Q_WR_TEST 0
+
+/* 分区地址从 board_flash_map.h 取，不在本文件写死（改分区时全工程跟着变） */
+#define APP_BASE      MCU_APP_BASE                     /* 0x08004000 */
+#define APP_FLASH_END (MCU_APP_BASE + MCU_APP_SIZE)    /* 0x08080000，开区间 */
+#define SRAM_BASE     0x20000000U                      /* SRAM 起点（与 CMSIS 同名，值相同） */
+#define SRAM_END      0x20020000U                      /* 128KB RAM 末尾 */
+
+extern volatile uint32_t g_w25q_id;
+void boot_w25q_init(void);
+uint32_t boot_flash_selftest(void);
+uint32_t w25_write_selftest(void);
+
+/* HAL_Init() 会打开 SysTick，而 startup 里 SysTick_Handler 的默认实现是 `B .` 死循环。
+ * 不给它一个真实现的话，bootloader 只要跑过 1ms 就会卡在那里。
+ * 这里只需要让 HAL 的时基继续走（HAL_GetTick / 超时判断都依赖它）。 */
+void SysTick_Handler(void)
+{
+    HAL_IncTick();
+}
 
 /* Bootloader 主函数：校验 App 向量表合法性，合法则跳转到用户应用程序 */
 int main(void)
 {
+    SCB->VTOR = 0x08000000U; /* 显式声明"我用的是自己的向量表"。
+                              * 复位后 VTOR 本来就是 0，在这里等价；
+                              * 写出来是为了以后有人改了 system_stm32f4xx.c 里的
+                              * USER_VECT_TAB_ADDRESS 也不会把 bootloader 带歪。 */
+    HAL_Init();
+    boot_w25q_init();
+
+#if BOOT_W25Q_WR_TEST
+    /* W25Q16 能写不了，直接决定 OTA 能不能落地——不通就停住 */
+    if (w25_write_selftest() != 0u)
+    {
+        while (1)
+        {
+        }
+    }
+#endif
+
+#if BOOT_FLASH_TEST
+    /* 自测失败就停在这里，不往下走——Flash 擦写出问题的 bootloader 绝不能放行。 */
+    if (boot_flash_selftest() != 0u)
+    {
+        while (1)
+        {
+        }
+    }
+#endif
+
+    /* ============================================================
+     * 自搬运自测（只跑一次，见 boot_ota.h 里的说明）
+     * 第一次上电：抄 App 区到 W25Q16 + 置标志 + 软复位
+     * 之后上电：看到"已自测"标记就什么都不做
+     * ============================================================ */
+#if BOOT_OTA_SELFCOPY_TEST
+    ota_selfcopy_once();
+#endif
+
+    /* ============================================================
+     * OTA：如果 W25Q16 里有"待升级"标志，先把固件搬进 App 区
+     * 返回 OTA_NONE / OTA_DONE / OTA_BAD_META → 继续正常启动
+     * 返回 OTA_COPY_FAIL / OTA_VERIFY_FAIL → App 区已不可信，绝不能跳
+     * ============================================================ */
+    g_ota_result = ota_run();
+
+    if ((g_ota_result == OTA_COPY_FAIL) || (g_ota_result == OTA_VERIFY_FAIL))
+    {
+        while (1)
+        {
+            /* 升级失败，App 区可能被擦了一半。
+             * 标志没有清掉，下次上电会再试一次；实在不行就用 ST-Link 重烧。 */
+        }
+    }
+
     /* 1. 读取 App 向量表前两项 */
     uint32_t app_msp;                   /* App 初始主栈指针（向量表偏移 0x00 处） */
     uint32_t app_reset;                 /* App 复位向量（向量表偏移 0x04 处） */

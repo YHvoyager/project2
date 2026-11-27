@@ -257,8 +257,19 @@ static void ota_on_data(const uint8_t *p, uint16_t n)
         return;
     }
 
-    printf("[OTA] blk %u -> 0x%06lX  (%u B)\r\n",
-           s_seq, (unsigned long)addr, n); /* 临时调试，验完删 */
+    /* 进度打印：每 32 块一行（约每 1/10 一次）。
+     * 为什么不再逐块打：460800 波特率下一行 printf 要阻塞约 3ms，
+     * 324 块就白扔 1 秒多；而且会把 W5500 的日志环冲灌爆，
+     * 上位机会收到大段"从头再来一遍"的假重启日志。 */
+    if ((s_seq % 32u) == 0u)
+    {
+        uint32_t total_blk = (s_fw_size + OTA_BLOCK_MAX - 1u) / OTA_BLOCK_MAX;
+
+        printf("[OTA] %lu/%lu blk  @0x%06lX\r\n",
+               (unsigned long)s_seq,
+               (unsigned long)total_blk,
+               (unsigned long)addr);
+    }
 
     ota_send_ack(s_seq); /* 回应 ACK，第 5 步实现 */
 }
@@ -347,6 +358,17 @@ static void ota_on_end(void)
 
     ota_send_ack(OTA_SEQ_CTRL); /* 回 ACK，通报整个升级流程成功 */
     s_recving = 0;              /* 清接收标志，准备接收下一轮升级 */
+
+    /* --- 升级完成，软复位，让 bootloader 接手搬运 ---
+     * 为什么要等 200ms 再复位：
+     *   ① ACK 是这一帧的唯一答复，发太早复位，ESP/上位机会以为失败并重传；
+     *   ② W25Q16 最后一次写完之后，芯片内部可能还在忙（W25_Write 已等忙，但留余量）；
+     *   ③ 复位后 CDC/USART 需要一点时间收尾。
+     * NVIC_SystemReset() 是内核级软复位，等价于按复位键，不需要任何外部引脚。 */
+    vTaskDelay(pdMS_TO_TICKS(200));
+    printf("[OTA] reboot to bootloader ...\r\n");
+    vTaskDelay(pdMS_TO_TICKS(50));
+    NVIC_SystemReset();
 }
 
 /* ===================== 帧校验与分发 ===================== */

@@ -75,6 +75,11 @@ void CRC32_Init(crc32_ctx_t *ctx)
     ctx->total = 0u;
 }
 
+//
+// @param ctx CRC32 状态上下文指针
+// @param data 数据指针
+// @param len 数据长度
+//
 void CRC32_Update(crc32_ctx_t *ctx, const void *data, uint32_t len)
 {
     const uint8_t *p = (const uint8_t *)data;

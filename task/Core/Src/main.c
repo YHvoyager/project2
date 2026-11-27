@@ -32,6 +32,7 @@
 #include "FreeRTOS_main.h"
 #include "Communication/RS485.h"
 #include "LVGL/LCD.h"
+#include "board_flash_map.h"   /* MCU_APP_BASE：App 向量表基址（唯一真相源） */
 
 /* 1 = 上电先整屏填红 600ms 再起 LVGL；0 = 跳过。
  * 排查黑屏用：看到红说明屏/SPI/初始化都通，问题在 LVGL 那侧。平时设 0。 */
@@ -78,7 +79,15 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  /* 向量表定位 + 中断总开关。
+   * 为什么要有这两句：
+   *   - App 链接在 0x08004000，复位后 VTOR 默认还是 0（=0x08000000 的 bootloader 表），
+   *     不设的话所有中断都会跑到 bootloader 的向量表里去；
+   *   - bootloader 跳过来时这两样已经设好了，这里再设一遍是幂等的；
+   *   - 但 App 被单独烧录（不经 bootloader）时，就靠这两句活了。
+   * 必须在 HAL_Init 之前 —— 它一开始就会开 SysTick 中断。 */
+  SCB->VTOR = MCU_APP_BASE;
+  __enable_irq();
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
