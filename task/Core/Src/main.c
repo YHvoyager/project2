@@ -21,6 +21,7 @@
 #include "adc.h"
 #include "dma.h"
 #include "fatfs.h"
+#include "rtc.h"
 #include "sdio.h"
 #include "spi.h"
 #include "usart.h"
@@ -120,12 +121,15 @@ int main(void)
   MX_USB_OTG_FS_PCD_Init();
   MX_ADC1_Init();
   MX_USART6_UART_Init();
-  /* SD 相关初始化不在这里做 —— 见下方 USER CODE BEGIN 2 的受控调用。
-   * 原因：CubeMX 会把这两行插在 LCD_Init / RS485_Init 之前，一旦 SD 卡或
-   * SDIO 引脚有问题，整机在屏幕还没初始化时就停住，串口一个字都出不来，
-   * 现场只能看到"黑屏"，完全无法定位。可选外设必须放在主功能之后。 */
+  /* ★ 这几个外设不在这里初始化 —— 见下方 USER CODE BEGIN 2 的受控调用。
+   * 原因：CubeMX 会把它们插在 LCD_Init / RS485_Init 之前，一旦 SD 卡、
+   * SDIO 引脚或 LSE 晶振有问题，整机在屏幕还没初始化时就停住，
+   * 串口一个字都出不来，现场只能看到"黑屏"，无法定位。
+   * 可选外设必须放在主功能之后。
+   * 2026-11-28：Generate 又一次取消注释，导致 SDIO 初始化跑两遍、第二次卡死，已恢复。 */
   // MX_SDIO_SD_Init();
   // MX_FATFS_Init();
+  // MX_RTC_Init();
   /* USER CODE BEGIN 2 */
 
   RS485_Init();
@@ -154,6 +158,30 @@ int main(void)
   MX_FATFS_Init();
   printf("[SD] SDIO+FATFS init done (真正初始化卡要等 f_mount)\r\n");
 #endif
+
+  /* ---- RTC 启用（LSE 32.768kHz）----
+   * 为什么不在 SystemClock_Config 里配 LSE：
+   *   那里失败会走 Error_Handler 直接熔断整机；LSE 是可选项，
+   *   起振失败只该跳过 RTC，不该让屏幕和串口一起停摆。
+   * osc.PLL.PLLState = RCC_PLL_NONE 绝不能漏：
+   *   否则 HAL_RCC_OscConfig 会顺手重配 PLL，把 168MHz 主频搞掉。 */
+  {
+    RCC_OscInitTypeDef osc = {0};
+
+    osc.OscillatorType = RCC_OSCILLATORTYPE_LSE;
+    osc.LSEState       = RCC_LSE_ON;
+    osc.PLL.PLLState   = RCC_PLL_NONE;
+
+    if (HAL_RCC_OscConfig(&osc) != HAL_OK)
+    {
+      printf("[RTC] LSE no start, RTC skipped\r\n");
+    }
+    else
+    {
+      MX_RTC_Init();
+      printf("[RTC] init done\r\n");
+    }
+  }
 
   /* 启动 FreeRTOS：内部会创建启动任务并调用 vTaskStartScheduler()，
      调度器一旦跑起来就不会再返回这里 */

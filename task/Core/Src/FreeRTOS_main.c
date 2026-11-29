@@ -16,6 +16,10 @@
 #include "Utils/FwHeader.h"
 #include "board_flash_map.h"
 #include "APP/APP_SDTest.h"
+#include "fatfs.h"
+#include "sdio.h"
+#include "Utils/SD.h"
+#include "rtc.h"
 
 /* 启动任务的配置 */
 #define START_TASK_STACK 256
@@ -25,7 +29,7 @@ StackType_t start_task_stack[START_TASK_STACK]; // 静态任务的任务栈以�
 StaticTask_t start_task_tcb;                    // 静态任务的TCB结构体类型
 static void start_task(void *pvParameters);
 
-#define TASK1_STACK 256
+#define TASK1_STACK 768
 #define TASK1_PRIORITY 1
 TaskHandle_t task1_handle;
 StackType_t task1_stack[TASK1_STACK]; // 静态任务的任务栈以数组存储
@@ -126,11 +130,11 @@ void start_task(void *pvParameters)
         printf("[ESP] task create success\r\n");
     else
         printf("[ESP] task create fail\r\n");
-#if SD_FEATURE_ENABLE
-    if (SDTest_TaskCreate() == pdPASS)
-        printf("[SD] task create success\r\n");
-    else
-        printf("[SD] task create fail\r\n");
+#if 0
+    // if (SDTest_TaskCreate() == pdPASS)
+    //     printf("[SD] task create success\r\n");
+    // else
+    //     printf("[SD] task create fail\r\n");
 #endif
 
     task1_handle = xTaskCreateStatic(
@@ -159,10 +163,37 @@ void start_task(void *pvParameters)
 //
 void task1(void *pvParameters)
 {
-    (void)pvParameters;
+    FRESULT fr;
 
+    (void)pvParameters;
+    vTaskDelay(pdMS_TO_TICKS(1000)); /* 等系统和卡上电稳定 */
+
+    /* ★ f_mount 必须保留：TH 任务里的 SD_Init() / SD_Record() 都依赖这次挂载，
+     *   删掉它记录会全部失败。本任务只负责挂载，不做文件读写。
+     *   RTC 打印已拆除（2026-11-28）：当时 MX_RTC_Init 未被调用，hrtc.Instance
+     *   为 NULL，读的是 0 地址别名区（Flash），得到固定的假时间 2000-01-23。 */
+    fr = f_mount(&SDFatFS, (TCHAR const *)SDPath, 1);
+    if (fr != FR_OK)
+    {
+        printf("[SD] mount failed: fr=%d\r\n", (int)fr);
+    }
+    else
+    {
+        printf("[SD] mount ok, TH 任务可以开始记录\r\n");
+    }
+
+    /* RTC 打印：GetTime 只读寄存器；GetDate 会忙等 RSF，必须紧跟在 GetTime 之后 */
     for (;;)
     {
-        vTaskDelay(1000);
+        RTC_TimeTypeDef t;
+        RTC_DateTypeDef d;
+
+        HAL_RTC_GetTime(&hrtc, &t, RTC_FORMAT_BIN);
+        HAL_RTC_GetDate(&hrtc, &d, RTC_FORMAT_BIN);
+        printf("[RTC] %04u-%02u-%02u  %02u:%02u:%02u\r\n",
+               2000u + d.Year, d.Month, d.Date,
+               t.Hours, t.Minutes, t.Seconds);
+
+        vTaskDelay(pdMS_TO_TICKS(5000));
     }
 }

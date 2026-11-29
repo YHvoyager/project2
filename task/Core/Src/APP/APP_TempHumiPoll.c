@@ -45,6 +45,8 @@ static void TempHumiPoll_Task(void *pvParameters)
 
     (void)pvParameters;
 
+    // SD_Init();
+
     xLastWakeTime = xTaskGetTickCount();
     printf("[TH] task start, %d ms\r\n", TH_POLL_PERIOD_MS);
 
@@ -63,6 +65,15 @@ static void TempHumiPoll_Task(void *pvParameters)
             s_th.valid = 1;
             s_th.count++;
             taskEXIT_CRITICAL();
+            
+            if(DataRecord(&s_th) == MSD_OK)
+            {
+                printf("[TH] record success\r\n");
+            }
+            else
+            {
+                printf("[TH] record fail\r\n");
+            }
 
             // printf("[TH] Humi: %d.%d %%RH   Temp: %d.%d C\r\n",
             //        regs[0] / 10, regs[0] % 10,   /* 559 → 55.9 */

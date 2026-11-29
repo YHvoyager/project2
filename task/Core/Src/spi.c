@@ -154,7 +154,10 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef* spiHandle)
     __HAL_LINKDMA(spiHandle,hdmarx,hdma_spi1_rx);
 
     /* SPI1_TX Init */
-    hdma_spi1_tx.Instance = DMA2_Stream3;
+    hdma_spi1_tx.Instance = DMA2_Stream5;   /* ★ 必须是 Stream5：Stream3 已被 SDIO_TX 占用，
+                                             *   见 stm32f4xx_it.c 的中断分配。
+                                             *   2026-11-28 恢复 spi.c 时退回 Stream3，
+                                             *   导致 SPI1 的 DMA 完成中断无人处理、LVGL 卡死。 */
     hdma_spi1_tx.Init.Channel = DMA_CHANNEL_3;
     hdma_spi1_tx.Init.Direction = DMA_MEMORY_TO_PERIPH;
     hdma_spi1_tx.Init.PeriphInc = DMA_PINC_DISABLE;

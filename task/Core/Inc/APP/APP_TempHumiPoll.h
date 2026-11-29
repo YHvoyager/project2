@@ -3,6 +3,7 @@
 
 #include "FreeRTOS.h"
 #include "task.h"
+#include "bsp_driver_sd.h"
 
 typedef struct
 {
