@@ -8,8 +8,10 @@
 
 /* UI 显示环冲：给 TFT 上的串口助手用。
  * 生产者有两个（ESP12S_Task 收行、LVGL 任务发 TX 回显），所以写入进临界区；
- * 消费者只有 LVGL 任务。满了挤掉最旧的，不丢新数据。 */
-#define ESP_UI_RING_SIZE 2048u
+ * 消费者只有 LVGL 任务。满了挤掉最旧的，不丢新数据。
+ * 2026-11-29：2048 → 512。它只是屏幕上的文本镜像，满了挤旧数据完全可接受，
+ * 而且 LVGL 每秒取几次，512 足够撑一次刷新。 */
+#define ESP_UI_RING_SIZE 512u
 #define ESP_UI_RING_MASK (ESP_UI_RING_SIZE - 1u)
 
 #define ESP_WIFI_SSID "XIE_PC"
@@ -26,6 +28,20 @@ static volatile uint8_t s_in_passthru; // 是否进入透传 1=是 0=否
 static volatile uint8_t s_tcp_ok; // 是否建连成功 1=是 0=否
 static volatile uint8_t s_wifi_ok; // 热点是否已连上 1=是 0=否
 static volatile uint8_t s_wifi_trying; // 正在连热点（CWJAP 已发出、还没结果）1=是 0=否
+
+/* 屏幕串口助手投递过来的指令：单槽缓冲。
+ * 同一时间只留一条 —— 手动点击发不了那么快，够用且不用建队列。 */
+static char     s_cmd_buf[128];
+static volatile uint8_t s_cmd_pending;
+
+/* 屏幕串口助手的"调试窗口"。
+ * 发 AT 必须先退出透传，而一退透传 OTA 就收不到帧了。为了不让
+ * "调一次串口助手"把 OTA 通道永久关掉，这里给一个超时窗口：
+ * 最后一次发指令之后 ESP_DBG_WINDOW_MS 内还可以继续调，
+ * 超时就自动 CIPCLOSE + 重建链路 + 回到透传，OTA 恢复常驻待命。
+ * 0 = 从没进过调试，不参与超时判断（否则上电就会被误判成"已到期"）。 */
+#define ESP_DBG_WINDOW_MS 60000u
+static volatile uint32_t s_dbg_until;
 static volatile uint8_t s_block_tx;    /* 1 = 封锁上行（退出透传的 +++ 静默窗） */
 static volatile uint8_t s_pt_allow = 1; /* 1 = 允许自动进透传；主动退出后清 0 */
 static uint16_t s_pt_try;         // 进透传的尝试次数（调不通时看它涨了多少）
@@ -130,8 +146,35 @@ static volatile uint16_t esp_tail; /* 只有任务改 */
 // @param 无
 // @return 无
 //
+/* PB11 (ESP12F_RST) 的初始化。
+ *
+ * ★ CubeMX 里根本没配这个脚 —— gpio.c 里搜不到 GPIO_PIN_11，
+ *   所以之前 esp_hard_reset() 里的 HAL_GPIO_WritePin 一直是**空操作**：
+ *   引脚停在复位后的浮空输入态，根本拉不动模块的 RST。
+ *
+ * 放在这里自己配，不依赖 CubeMX：
+ *   · 改 .ioc 或重新 Generate 不会把它冲掉
+ *   · ESP_Init() 可能被任务和 esp_hard_reset() 两处调用，重复配一次 IO 无害
+ */
+static void esp_rst_pin_init(void)
+{
+    GPIO_InitTypeDef g = {0};
+
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+
+    g.Pin   = ESP12F_RST_Pin;
+    g.Mode  = GPIO_MODE_OUTPUT_PP;
+    g.Pull  = GPIO_PULLUP;
+    g.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(ESP12F_RST_GPIO_Port, &g);
+
+    /* 默认释放（高电平），模块正常跑 */
+    HAL_GPIO_WritePin(ESP12F_RST_GPIO_Port, ESP12F_RST_Pin, GPIO_PIN_SET);
+}
+
 void ESP_Init(void)
 {
+    esp_rst_pin_init(); /* 先把 RST 脚配好，否则后面拉它没用 */
     esp_last = 0;
 
     /* 发送互斥量：只需要创建一次 */
@@ -677,6 +720,39 @@ uint8_t ESP_ExitPassthru(void)
 }
 
 //
+// @brief  OTA 收尾：复位 MCU 之前把 ESP 拉回干净状态
+// @note   全程尽力而为，任何一步失败都继续往下走 —— MCU 该复位还是要复位，
+//         不能因为模块没理你就卡在升级流程里出不来。
+//
+void ESP_EnsureCleanForReboot(void)
+{
+    printf("[OTA] clean ESP before reboot\r\n");
+
+    /* ① 先退出透传。
+     *    CIPMODE=1 时串口上的 "AT+RST" 会被当成 TCP 数据转发给服务器，
+     *    ESP 根本不解析 —— 这一步不能省。 */
+    if (s_in_passthru)
+    {
+        if (!ESP_ExitPassthru())
+            printf("[OTA] leave passthru failed, try AT+RST anyway\r\n");
+    }
+
+    /* ② 软复位模块：重启后波特率回到 115200、模式回到命令态。
+     *    不等 OK —— 它收到 RST 立刻重启，那之后不会再有回应。 */
+    ESP_SendLine("AT+RST");
+    vTaskDelay(pdMS_TO_TICKS(300));
+
+    /* ③ 硬复位兜底。只有 PB11 真的接到模块 RST 时这一步才有效，
+     *    没接也没关系，② 的 AT+RST 通常已经够了。 */
+    HAL_GPIO_WritePin(ESP12F_RST_GPIO_Port, ESP12F_RST_Pin, GPIO_PIN_RESET);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    HAL_GPIO_WritePin(ESP12F_RST_GPIO_Port, ESP12F_RST_Pin, GPIO_PIN_SET);
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    printf("[OTA] ESP reset, MCU reboot next\r\n");
+}
+
+//
 // @brief 透传态下行通道：原样发送，不补 CRLF、不回显到 TFT
 // @param data 要发给 ESP 的字节（ESP 会原封不动塞进 TCP）
 // @param len  字节数
@@ -760,6 +836,7 @@ static void esp_handle_passthru_timeout(void)
     s_in_passthru = 0u;
     s_tcp_ok = 0u;
     s_pt_allow = 1u;
+    s_dbg_until = 0u; /* 链路已经重置，串口助手的调试窗口一并作废 */
     printf("[NET] link reset, retry network\r\n");
 }
 
@@ -1043,6 +1120,31 @@ uint8_t ESP_IsWifiTrying(void)
 }
 
 //
+// @brief  投递一条 AT 指令给 ESP 任务（屏幕串口助手的 Send 按钮走这条）
+// @param  line 指令内容，末尾不用带 CRLF
+// @return 1 = 已投递；0 = 参数为空
+// @note   只做内存拷贝，立刻返回，不碰串口 —— 所以 LVGL 任务里调它不会卡界面。
+//         真正的发送 + 必要的"退出透传"都在 ESP 任务里做。
+//         加临界区是因为拷贝 128 字节要几十微秒，期间被 ESP 任务切走会拿到半条。
+//
+uint8_t ESP_PostLine(const char *line)
+{
+    if (line == NULL || line[0] == '\0')
+        return 0u;
+
+    taskENTER_CRITICAL();
+    strncpy(s_cmd_buf, line, sizeof(s_cmd_buf) - 1u);
+    s_cmd_buf[sizeof(s_cmd_buf) - 1u] = '\0';
+    s_cmd_pending = 1u;
+    taskEXIT_CRITICAL();
+
+    /* 刷新调试窗口：用户还在操作，先别急着把透传抢回去 */
+    s_dbg_until = HAL_GetTick() + ESP_DBG_WINDOW_MS;
+
+    return 1u;
+}
+
+//
 // @brief 建立到 PC 的 TCP 连接
 // @return ESP_OK / ESP_FAIL
 //
@@ -1123,23 +1225,136 @@ static void esp_drain(uint16_t max_lines)
 
 static void ESP12S_Task(void *pv)
 {
+    uint8_t   at_ok = 0;    /* 1 = 收到过应答（OK 或 ERROR 都算） */
+    uint8_t   at_err = 0;   /* 1 = 应答是 ERROR：链路通，但模块状态不对 */
+    esp_ret_t r;
+
+    (void)pv;
+
     ESP_Init(); /* 启动 DMA + IDLE，此时波特率是 usart.c 里的 115200 */
 
-    /* 等 ESP 启动完成。启动横幅会由 ESP_WaitReady 边读边丢弃。
-     * 如果 ready 已经过去了（比如 ESP 一直没断电），会超时 3 秒，
-     * 之后靠下面的 AT 探测兜底。 */
-    if (!ESP_WaitReady(3000))
-        printf("[ESP] no ready banner, probing...\r\n");
-
-    /* 再等 200ms 让横幅彻底吐完，然后把残留字节清掉。
-     * 不清的话横幅末尾的 "####" 会和第一条 AT 的回显拼成一行。 */
-    vTaskDelay(pdMS_TO_TICKS(200));
+    /* 先清一下环冲：软复位后 ESP 可能还在往外吐数据，
+     * 不清会把残留和第一条 AT 的应答拼成一行。 */
+    vTaskDelay(pdMS_TO_TICKS(50));
     ESP_Flush();
 
-    printf("[ESP] init ok\r\n");
+    /* ================= 第一步：找模块的波特率 + 判断它是否健康 =================
+     *
+     * ★ 判"通"的标准是「有没有回话」，不是「回的是不是 OK」。
+     *   ESP_TIMEOUT 才是真不通（一个字节都没回来）；
+     *   ESP_FAIL（收到 ERROR）说明**模块听懂了这条指令**，只是当前状态拒绝执行 ——
+     *   典型就是卡在上一轮的透传态里（TCP 已经断了，它退出半截）。
+     *   上一版把 ERROR 也当"不通"处理，于是接着硬复位，
+     *   把本来能救的链路又折腾掉一次。
+     *
+     * 波特率错位的成因：上一轮 ESP_TryHighBaud() 用 AT+UART_CUR 把模块提到 460800，
+     * 那是"掉电才恢复"的临时设置；OTA 走 NVIC_SystemReset() 时 ESP 不断电，
+     * 而 MCU 重新跑 usart.c 又回到 115200。 */
+    r = ESP_Cmd("AT", 1000);
 
-    /* ================= 初始化序列 ================= */
-    printf("[CMD] AT   -> %d\r\n", ESP_Cmd("AT", 1000)); /* 握手探测 */
+    if (r == ESP_TIMEOUT)
+    {
+        printf("[ESP] no resp @115200, try 460800\r\n");
+
+        esp_set_baud(ESP_BAUD_HIGH);
+        vTaskDelay(pdMS_TO_TICKS(200)); /* 等线路稳定，也让 ESP 那边 RX FIFO 排空 */
+        ESP_Flush();                    /* 清掉切换瞬间进 MCU 环冲的乱码 */
+
+        r = ESP_Cmd("AT", 1000);
+    }
+
+    /* 不是 OK 就再试一次。
+     * 刚切完波特率时，ESP 的 RX FIFO 里可能还卡着上一档速率下发过去的半条指令，
+     * 会让第一条 AT 回 ERROR（实测就是这么回事）。隔 100ms 再发一次，
+     * 这次的结果才可信 —— 不能拿一次 ERROR 就断定模块坏了。 */
+    if (r != ESP_OK)
+    {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        ESP_Flush();
+        r = ESP_Cmd("AT", 1000);
+    }
+
+    if (r != ESP_TIMEOUT)
+    {
+        at_ok = 1;
+        if (r != ESP_OK)
+        {
+            at_err = 1; /* 收到了 ERROR：能通信，但模块不在正常命令模式 */
+            printf("[ESP] link OK but module busy (ERROR), will recover\r\n");
+        }
+    }
+
+    /* ================= 第二步：模块状态不对 → 主动恢复 ================= */
+    if (at_ok && at_err)
+    {
+        /* 卡在透传态时 AT 和 AT+RST 都会被当 TCP 数据发走，所以先 +++ 退透传。
+         * s_in_passthru 此刻是 0，ESP_ExitPassthru 会因为"本来就不在透传"
+         * 直接返回，所以先置 1 强制走一遍完整流程。 */
+        s_in_passthru = 1u;
+        (void)ESP_ExitPassthru();
+        s_in_passthru = 0u;
+        s_pt_allow    = 1u; /* ★ 恢复：否则主循环永远不自动进透传，OTA 通道建不起来 */
+
+        /* 再硬复位一次，把模块彻底拉回出厂态（115200 + 命令模式）。
+         * 这一步不依赖 RST 线：AT+RST 走的是指令通道。 */
+        ESP_Flush();
+        ESP_SendLine("AT+RST");
+        vTaskDelay(pdMS_TO_TICKS(3000)); /* 等它重启完 */
+        ESP_Flush();
+
+        esp_set_baud(ESP_BAUD_DEFAULT); /* 重启后一定是 115200 */
+        (void)ESP_WaitReady(5000);
+        ESP_Flush();
+
+        printf("[ESP] module restarted by AT+RST\r\n");
+    }
+
+    /* ================= 第三步：两档都没回话，才动硬的 ================= */
+    if (!at_ok)
+    {
+        /* 走到这里说明真联系不上模块了。硬复位让它重启 ——
+         * ESP 重启后波特率一定回到 115200。
+         * 前提是 PB11 真的接到了模块的 RST（见 esp_rst_pin_init 的说明）。 */
+        printf("[ESP] AT no resp -> hard reset module\r\n");
+
+        esp_set_baud(ESP_BAUD_DEFAULT);
+        vTaskDelay(pdMS_TO_TICKS(20));
+
+        HAL_GPIO_WritePin(ESP12F_RST_GPIO_Port, ESP12F_RST_Pin, GPIO_PIN_RESET);
+        vTaskDelay(pdMS_TO_TICKS(100));
+        HAL_GPIO_WritePin(ESP12F_RST_GPIO_Port, ESP12F_RST_Pin, GPIO_PIN_SET);
+
+        /* 5 秒够 bootloader 跑完并吐出启动横幅，横幅由 ESP_WaitReady 边读边丢 */
+        if (!ESP_WaitReady(5000))
+            printf("[ESP] no ready banner after hard reset\r\n");
+
+        /* 横幅末尾的 "####" 会和第一条 AT 的回显拼成一行，必须清 */
+        vTaskDelay(pdMS_TO_TICKS(200));
+        ESP_Flush();
+
+        if (ESP_Cmd("AT", 1000) != ESP_OK)
+        {
+            /* ---- 兜底：RST 线没接 / 接触不良时硬复位是空的，改用 +++ 退透传 ---- */
+            printf("[ESP] still no resp, forcing +++ exit\r\n");
+
+            /* s_in_passthru 此刻是 0，ESP_ExitPassthru() 会因为"本来就不在透传"
+             * 直接返回成功、什么都不做。先置 1 强制走完整个 +++ 流程。 */
+            s_in_passthru = 1u;
+            (void)ESP_ExitPassthru();
+            s_in_passthru = 0u;
+
+            /* ★ 必须清回来：ESP_ExitPassthru 成功时会把 s_pt_allow 置 0
+             * （它假设是用户主动退出，不想被自动送回去）。但这里是开机流程，
+             * 不清回来的话主循环最后一个分支永远不调 ESP_EnterPassthru，
+             * OTA 通道就一直不会建立。 */
+            s_pt_allow = 1u;
+
+            ESP_Flush();
+            printf("[CMD] AT   -> %d (after +++)\r\n", ESP_Cmd("AT", 1000));
+        }
+    }
+
+    printf("[ESP] init ok\r\n");
 
     ESP_Cmd("ATE0", 1000); /* 关回显，之后日志里只有 ESP 的响应，干净 */
 
@@ -1158,6 +1373,36 @@ static void ESP12S_Task(void *pv)
      * 一睡 3 秒会让 receive 区整段空白。 */
     while (1)
     {
+        /* ★ 屏幕串口助手投递的指令，优先级最高。
+         * 透传态下必须先退出透传：CIPMODE=1 时 ESP 把串口收到的每个字节
+         * 原样塞进 TCP，根本不看内容是不是 AT 指令 ——
+         * "发了 AT 一点反应都没有"就是这么来的，不是模块坏了。 */
+        if (s_cmd_pending)
+        {
+            char cmd[128];
+
+            taskENTER_CRITICAL();
+            memcpy(cmd, s_cmd_buf, sizeof(cmd));
+            s_cmd_pending = 0u;
+            taskEXIT_CRITICAL();
+
+            if (s_in_passthru)
+            {
+                printf("[AT] leaving passthru for cmd\r\n");
+                ESP_ExitPassthru(); /* 2.2 秒静默 + +++，在 ESP 任务里阻塞没问题 */
+            }
+
+            /* 丢掉环冲里的残行：否则上一条指令迟到的 "OK"
+             * 会被当成这条的应答，看起来像"张冠李戴" */
+            ESP_Flush();
+            ESP_SendLine(cmd); /* 自动补 CRLF，并回显到 TFT 接收区 */
+            printf("[AT] send: %s\r\n", cmd);
+
+            /* 给 ESP 留出开口的时间，紧接着的 esp_drain 才接得到回复 */
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
         if (s_in_passthru)
         {
             esp_pump_stream();
@@ -1230,7 +1475,23 @@ static void ESP12S_Task(void *pv)
              *   没有这个开关，ESP_ExitPassthru() 里把 s_in_passthru 清 0 之后，
              *   3 秒内又会被这里重新送进透传 —— 退一次进一次，无限循环。 */
             if (s_pt_allow)
+            {
                 ESP_EnterPassthru();   /* 内部会写 s_in_passthru */
+            }
+            else if ((s_dbg_until != 0u) &&
+                     ((int32_t)(HAL_GetTick() - s_dbg_until) >= 0))
+            {
+                /* ---- 调试窗口到期，把通道还给 OTA ----
+                 * 必须整条链路重建：ESP 的 AT+CIPMODE=1 只能在"尚未建连"时设置，
+                 * 对已建连的 TCP 直接改 CIPMODE 会回 ERROR。所以流程是
+                 * CIPCLOSE 断掉 → 清 s_tcp_ok → 让主循环走 esp_open_tcp()
+                 * 重新 CIPMODE=1 + CIPSTART → 再 CIPSEND 进透传。 */
+                printf("[AT] window closed, restore passthru\r\n");
+                s_dbg_until = 0u;
+                s_pt_allow  = 1u;
+                s_tcp_ok    = 0u;                    /* 逼主循环重建 TCP */
+                ESP_Cmd("AT+CIPCLOSE", 2000);        /* 没连上时回 ERROR，无害 */
+            }
         }
     }
 }

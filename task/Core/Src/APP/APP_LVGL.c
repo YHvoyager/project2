@@ -289,6 +289,21 @@ static void ui_bind_objects(void)
         ui_recv_area = child_of_class(tab_esp, &lv_textarea_class, 0); /* text_area_70 */
         ui_send_area = child_of_class(tab_esp, &lv_textarea_class, 1); /* text_area_63 */
 
+        /* 第一个按钮原来是「\r\n」（只是往输入框里插一个换行，看不出反馈），
+         * 功能已改成"发送但不清空"，文字跟着改成"重发"。
+         * 在代码里改文字，免得 AnyUI 下次导出又变回 \r\n。 */
+        {
+            lv_obj_t *btn = child_of_class(tab_esp, &lv_button_class, 0); /* huanhang_button */
+
+            if (btn != NULL)
+            {
+                lv_obj_t *lbl = lv_obj_get_child(btn, 0); /* label_69 */
+
+                if (lbl != NULL && lv_obj_check_type(lbl, &lv_label_class))
+                    lv_label_set_text(lbl, "\351\207\215\345\217\221"); /* 重发 */
+            }
+        }
+
         if (ui_recv_area != NULL && !lv_obj_check_type(ui_recv_area, &lv_textarea_class))
             ui_recv_area = NULL;
         if (ui_send_area != NULL && !lv_obj_check_type(ui_send_area, &lv_textarea_class))

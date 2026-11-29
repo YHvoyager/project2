@@ -68,17 +68,66 @@ void ui_switch_led(lv_event_t *event)
 /* "\r\n" 按钮：给发送区末尾追加回车换行。
  * 先把光标挪到末尾，否则会插在键盘留下的光标位置。 */
 /* anyui:preserve begin huanhang */
-void huanhang(lv_event_t *event)
+/* 发送的公共实现，「发送」和「重发」两个按钮共用。
+ *   clear_after = 1  发完清空输入框（发送按钮，方便连着打新指令）
+ *   clear_after = 0  保留内容（重发按钮，方便连着发同一条 / 改个参数再发） */
+static void send_area_text(uint8_t clear_after)
 {
-    lv_obj_t *ta = APP_UI_SendArea();
-
-    (void)event;
+    lv_obj_t *ta  = APP_UI_SendArea();
+    const char *txt;
+    char   buf[128];
+    size_t len;
 
     if (ta == NULL)
         return;
 
-    lv_textarea_set_cursor_pos(ta, LV_TEXTAREA_CURSOR_LAST);
-    lv_textarea_add_text(ta, "\r\n");
+    txt = lv_textarea_get_text(ta);
+    len = (txt != NULL) ? strlen(txt) : 0u;
+
+    if (len >= sizeof(buf))
+        len = sizeof(buf) - 1u;
+
+    if (len > 0u)
+        memcpy(buf, txt, len);
+    buf[len] = '\0';
+
+    /* 剥掉末尾所有 \r \n。
+     * 输入框里要是手动换过行，末尾会带一个；不剥就变成 "AT\r\n\r\n" ——
+     * ESP 会把第二个空行当成一条新指令，回两次 ERROR，很容易以为指令写错了。
+     * 结尾的 CRLF 由 ESP_SendLine 统一补一次。 */
+    while (len > 0u && (buf[len - 1u] == '\r' || buf[len - 1u] == '\n'))
+        buf[--len] = '\0';
+
+    if (len == 0u)
+    {
+        printf("[UI] send: empty\r\n");
+        return;
+    }
+
+    /* 投递给 ESP 任务，不在这里直接写串口，原因有两个：
+     * ① 透传态下要先退出透传（2.2 秒静默），在 LVGL 任务里做会把界面卡死；
+     * ② ESP 任务可能正在 ESP_Cmd 里等应答，从别的任务插一脚会抢串口。 */
+    if (!ESP_PostLine(buf))
+    {
+        printf("[UI] send: post failed\r\n");
+        return;
+    }
+
+    if (clear_after)
+        lv_textarea_set_text(ta, "");
+
+    printf("[UI] send %u bytes: %s\r\n", (unsigned)len, buf);
+}
+
+/* 「重发」按钮（AnyUI 里叫 huanhang_button，屏幕上文字已经在
+ * APP_LVGL.c 的 ui_bind_objects 里改成了"重发"）。
+ * 原来它只是往输入框插一个换行，看不出任何反馈 —— 因为 LVGL 只认 '\n'，
+ * '\r' 没有字形，点了就是"行尾多了个看不见的东西 + 换行"。
+ * 现在发送时会自动补 CRLF，这个按钮改成"发送但不清空"更有用。 */
+void huanhang(lv_event_t *event)
+{
+    (void)event;
+    send_area_text(0);
 }
 /* anyui:preserve end huanhang */
 
@@ -101,30 +150,10 @@ void Clear(lv_event_t *event)
  * 走 ESP_SendRaw 而非 ESP_SendLine —— 后者必补 CRLF，"\r\n" 按钮就白加了。
  * 发完不清空输入区，方便连发同一条；要清就点 Clear。 */
 /* anyui:preserve begin Send */
+/* 「发送」按钮：发完清空输入框，方便连着打下一条 */
 void Send(lv_event_t *event)
 {
-    lv_obj_t *ta = APP_UI_SendArea();
-    const char *txt;
-    size_t len;
-
     (void)event;
-
-    if (ta == NULL)
-        return;
-
-    txt = lv_textarea_get_text(ta);
-    len = (txt != NULL) ? strlen(txt) : 0u;
-
-    if (len == 0u)
-    {
-        printf("[UI] send: empty\r\n");
-        return;
-    }
-
-    if (len > 200u) /* ESP 侧行缓冲是 128 字节级别，挡一下 */
-        len = 200u;
-
-    ESP_SendRaw((const uint8_t *)txt, (uint16_t)len);
-    printf("[UI] send %u bytes\r\n", (unsigned)len);
+    send_area_text(1);
 }
 /* anyui:preserve end Send */

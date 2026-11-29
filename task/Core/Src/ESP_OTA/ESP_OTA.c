@@ -6,6 +6,7 @@
 #include "Boot/fw_header.h"       /* fw_header_t / FW_HDR_MAGIC / FW_STATE_PENDING */
 #include "board_flash_map.h"      /* W25_OTA_ADDR / W25_OTA_SIZE / W25_META_ADDR */
 #include "main.h"                 /* HAL_OK */
+#include "Communication/ESP12S.h" /* ESP_EnsureCleanForReboot，复位前清模块用 */
 #include "FreeRTOS.h"             /* vTaskDelay / pdMS_TO_TICKS */
 #include "task.h"
 #include <string.h> /* memset */
@@ -366,6 +367,19 @@ static void ota_on_end(void)
      *   ③ 复位后 CDC/USART 需要一点时间收尾。
      * NVIC_SystemReset() 是内核级软复位，等价于按复位键，不需要任何外部引脚。 */
     vTaskDelay(pdMS_TO_TICKS(200));
+
+    /* ★ 复位 MCU 之前，先把 ESP 拉回干净状态（115200 + 命令模式）。
+     *
+     * 不做这一步会发生什么（实测踩过）：MCU 走 NVIC_SystemReset() 软复位，
+     * 但 ESP 并不断电 —— 它还停在 OTA 时的 460800 波特率 + 透传态。
+     * MCU 重启后 usart.c 重新按 115200 初始化，两边错位：
+     *   AT / +++ / AT+RST 全部超时，一个字都收不到，
+     *   屏幕一直显示 WiFi 没连上，**必须关一次电源**才恢复。
+     *
+     * 这里在 MCU 还活着、还能跟 ESP 说话的时候，先退透传再 AT+RST，
+     * 让它自己重启回 115200。MCU 重启那几秒正好也是 ESP 启动的时间。 */
+    ESP_EnsureCleanForReboot();
+
     printf("[OTA] reboot to bootloader ...\r\n");
     vTaskDelay(pdMS_TO_TICKS(50));
     NVIC_SystemReset();

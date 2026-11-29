@@ -168,8 +168,9 @@ void task1(void *pvParameters)
     (void)pvParameters;
     vTaskDelay(pdMS_TO_TICKS(1000)); /* 等系统和卡上电稳定 */
 
-    /* ★ f_mount 必须保留：TH 任务里的 SD_Init() / SD_Record() 都依赖这次挂载，
-     *   删掉它记录会全部失败。本任务只负责挂载，不做文件读写。 */
+    /* ★ 挂载 + 表头一次性做完。
+     *   顺序不能反：f_mount 之前碰文件，FatFs 一律返回 FR_NOT_READY(3)，
+     *   TH 任务原来在 t=0 就调 SD_Init，结果表头从来没建成过。 */
     fr = f_mount(&SDFatFS, (TCHAR const *)SDPath, 1);
     if (fr != FR_OK)
     {
@@ -178,6 +179,16 @@ void task1(void *pvParameters)
     else
     {
         printf("[SD] mount ok, TH 任务可以开始记录\r\n");
+
+        /* 校验表头：格式对就继续追加；不对（旧版 CSV / 没表头）就归档旧文件重建 */
+        if (SD_Init() == HAL_OK)
+        {
+            printf("[SD] record.txt ready: %s\r\n", SD_RECORD_COLS);
+        }
+        else
+        {
+            printf("[SD] record.txt init failed（记录会写不进去）\r\n");
+        }
     }
 
     /* RTC 走时观察：每 5 秒打一行。RTC 由 LSE 独立计时，和 168MHz 主频、

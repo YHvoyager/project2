@@ -1,6 +1,10 @@
 #include "Communication/LOG.h"
 
-#define LOG_BUF_SIZE 2048u           // 环形缓冲区大小，2k
+/* 环形缓冲区大小。2026-11-29：2048 → 1024（省 1KB RAM）。
+ * 消费者是 W5500 的日志泵，每轮都会把数据取走，1KB 足够缓冲一次 printf 高峰；
+ * 满了是"丢新 + 置溢出标志"，泵会补一行提示，不会破坏已有日志。
+ * ★ 必须是 2 的幂 —— s_head/s_tail 用掩码取模。 */
+#define LOG_BUF_SIZE 1024u           // 环形缓冲区大小，1k
 #define LOG_MASK (LOG_BUF_SIZE - 1u) // 环形缓冲区掩码，用于快速取模
 
 static uint8_t s_buf[LOG_BUF_SIZE];

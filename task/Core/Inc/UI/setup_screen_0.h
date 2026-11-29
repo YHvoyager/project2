@@ -28,7 +28,6 @@ typedef struct {
     lv_obj_t *tab_60;
     lv_obj_t *text_area_70;
     lv_obj_t *huanhang_button;
-    lv_obj_t *checkbox_77;
     lv_obj_t *label_69;
     lv_obj_t *Clear_button;
     lv_obj_t *label_67;

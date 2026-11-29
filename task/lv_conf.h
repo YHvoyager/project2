@@ -53,16 +53,23 @@
 
 #if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
     /*Size of the memory available for `lv_malloc()` in bytes (>= 2kB)*/
-    /* F407VET6: 模板默认 64KB 会顶爆 SRAM。
-     * 账本：现有 ZI 89136B(含 FreeRTOS heap 75KB) + 28KB(LVGL 对象池) = 117.8KB < 128KB。
-     * 显示缓冲不走这里，单独放 CCM(0x10000000)。不够时先降到 24KB 再试。 */
+    /* F407VET6 有 64KB CCM（0x10000000 起，DMA 访问不到，只有 CPU 能用）。
+     * 2026-11-29：对象池整块搬进 CCM，SRAM 立刻省下 28,672 字节。
+     * CCM 目前的分工（必须和 lv_port_disp.c 里的 CCM_BASE 对得上，改一处就要改另一处）：
+     *   0x10000000 ~ 0x100077FF  30,720B  显示绘制缓冲 s_draw_buf（LVGL 渲染目标）
+     *   0x10007800 ~ 0x10007FFF   2,048B  空隙（只为对齐，不用）
+     *   0x10008000 ~ 0x1000EFFF  28,672B  ← 就是这块对象池
+     *   0x1000F000 ~ 0x1000FFFF   4,096B  余量
+     * 为什么能搬：对象池只有 CPU 读写；DMA 碰的是 s_tx_buf（SPI 发送源），
+     * 它在普通 SRAM 里，不受影响。
+     * ⚠ 这里改值之后必须 Rebuild（全量），增量编译不会重编 lv_mem 相关代码。 */
     #define LV_MEM_SIZE (28 * 1024U)          /*[bytes]*/
 
     /*Size of the memory expand for `lv_malloc()` in bytes*/
     #define LV_MEM_POOL_EXPAND_SIZE 0
 
     /*Set an address for the memory pool instead of allocating it as a normal array. Can be in external SRAM too.*/
-    #define LV_MEM_ADR 0     /*0: unused*/
+    #define LV_MEM_ADR 0x10008000   /* 0 = 用普通数组（占 SRAM）；这里指向 CCM 空闲段 */
     /*Instead of an address give a memory allocator that will be called to get a memory pool for LVGL. E.g. my_malloc*/
     #if LV_MEM_ADR == 0
         #undef LV_MEM_POOL_INCLUDE

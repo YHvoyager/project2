@@ -22,6 +22,14 @@ static uint8_t s_draw_buf[MY_DRAW_BUF_SIZE];
 #define s_draw_buf CCM_BASE
 #define LV_TX_BUF_SIZE   (LCD_W * MY_DRAW_BUF_ROWS * 3u) /* 46080 */
 static uint8_t s_tx_buf[LV_TX_BUF_SIZE];
+
+/* ★ 编译期守住 CCM 的分界线：LVGL 对象池从 0x10008000 开始（见 lv_conf.h 的 LV_MEM_ADR）。
+ * 绘制缓冲一旦涨过 0x8000（32KB），就会和对象池重叠 —— 现象是屏幕随机花屏、
+ * LVGL 申请内存莫名失败，而且极难查。所以在这里直接让它编译不过。
+ * 现在 320×48×2 = 30,720B，离红线还有 2KB。 */
+#if (LCD_W * MY_DRAW_BUF_ROWS * 2u) > 0x8000u
+#error "s_draw_buf 越过 0x10008000，会和 LVGL 对象池重叠：改小 MY_DRAW_BUF_ROWS 或改大 LV_MEM_ADR"
+#endif
 #endif
 
 static lv_display_t *s_disp = NULL;

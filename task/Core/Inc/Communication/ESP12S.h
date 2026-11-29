@@ -57,6 +57,22 @@ uint8_t ESP_SyncRtcTime(void);
 uint8_t    ESP_IsWifiConnected(void); /* 1 = 已连上热点并拿到 IP */
 uint8_t    ESP_IsWifiTrying(void);    /* 1 = 正在连（CWJAP 还没结果） */
 
+/* ---------- 屏幕串口助手用：投递一条 AT 指令 ----------
+ * 非阻塞，任意任务可调。真正的发送在 ESP 任务里做，原因有三：
+ *   ① 发送前可能要退出透传，那要 2.2 秒静默，不能卡在 LVGL 任务里；
+ *   ② 透传态下发 AT 会被当成 TCP 数据，ESP 根本不解析；
+ *   ③ ESP 任务的 ESP_Cmd 正在等应答时，别从别的任务插一脚抢串口。
+ * 指令末尾不用自己带 CRLF，ESP_SendLine 会补。 */
+uint8_t    ESP_PostLine(const char *line); /* 1 = 已投递；0 = 参数为空 */
+
+/* ---------- OTA 收尾专用：复位 MCU 之前把模块拉回干净状态 ----------
+ * 调用场景：ESP_OTA 收完固件、写完元数据、回完 ACK，即将 NVIC_SystemReset() 之前。
+ * 做的事：退出透传 → AT+RST → 再拉一次 RST 兜底，全程不依赖返回值。
+ * 为什么必须做：MCU 软复位后 usart.c 重新按 115200 初始化，而 ESP 不会断电，
+ * 它还停在 OTA 时的 460800 + 透传态 —— 两边对不上，所有 AT 全部超时，
+ * 现象就是"OTA 完成后一直显示 WiFi 没连上，必须关一次电源才好"。 */
+void       ESP_EnsureCleanForReboot(void);
+
 /* ---------- 串口助手用的 UI 显示通道 ----------
  * ESP_ReadLine 每读到一行就镜像一份进环冲，LVGL 任务用 ESP_UiTake() 取走显示。
  * 不让 LVGL 直接读，是因为行拼装缓冲 s_line 是全局唯一的（两个读者会抢字符），

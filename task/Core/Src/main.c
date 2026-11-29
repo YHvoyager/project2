@@ -118,7 +118,11 @@ int main(void)
   MX_SPI1_Init();
   MX_SPI2_Init();
   MX_USART3_UART_Init();
-  MX_USB_OTG_FS_PCD_Init();
+  /* 2026-11-29 停用 USB OTG：全工程没有任何 CDC/MSC 应用，纯占 RAM。
+   * hpcd_USB_OTG_FS 这个句柄本身就有 1252 字节，加上 usb_otg.o 的代码。
+   * CubeMX 重新 Generate 会把这行插回来，看到再注释掉。
+   * （若以后要做 USB 虚拟串口，取消注释即可，代码都还在。） */
+  // MX_USB_OTG_FS_PCD_Init();
   MX_ADC1_Init();
   MX_USART6_UART_Init();
   /* ★ 这几个外设不在这里初始化 —— 见下方 USER CODE BEGIN 2 的受控调用。
