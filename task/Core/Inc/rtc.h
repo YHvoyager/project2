@@ -42,6 +42,18 @@ void MX_RTC_Init(void);
 
 /* USER CODE BEGIN Prototypes */
 
+/* 设置日期时间（年份 2000~2099）。星期由函数内部按日期自动算出，
+ * 调用者不用管。写成功后会在备份寄存器里打上"已设置"标记，
+ * 下次上电不会再把时间拨回来。 */
+HAL_StatusTypeDef RTC_SetDateTime(uint16_t year, uint8_t month, uint8_t day,
+                                  uint8_t hour, uint8_t minute, uint8_t second);
+
+/* 读当前日期时间（任何指针传 NULL 表示不需要该项）。
+ * 内部顺序固定为 GetTime → GetDate，不要自己拆开调用。 */
+HAL_StatusTypeDef RTC_GetDateTime(uint16_t *year, uint8_t *month, uint8_t *day,
+                                  uint8_t *hour, uint8_t *minute, uint8_t *second,
+                                  uint8_t *weekday);
+
 /* USER CODE END Prototypes */
 
 #ifdef __cplusplus

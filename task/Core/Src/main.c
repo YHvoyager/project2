@@ -160,6 +160,9 @@ int main(void)
 #endif
 
   /* ---- RTC 启用（LSE 32.768kHz）----
+   * 这里只负责"把 RTC 跑起来 + 给一个兜底时间"。
+   * 联网后 ESP12S 任务会用 SNTP 拿到的时间覆盖它（ESP_SyncRtcTime），
+   * 所以在网络正常的情况下，rtc.c 里的 RTC_DEF_* 平时用不上。
    * 为什么不在 SystemClock_Config 里配 LSE：
    *   那里失败会走 Error_Handler 直接熔断整机；LSE 是可选项，
    *   起振失败只该跳过 RTC，不该让屏幕和串口一起停摆。
@@ -178,8 +181,22 @@ int main(void)
     }
     else
     {
+      uint16_t y = 0;
+      uint8_t  mo = 0, da = 0, hh = 0, mi = 0, ss = 0;
+
       MX_RTC_Init();
-      printf("[RTC] init done\r\n");
+
+      /* 回读一遍：证明 SetTime/SetDate 真的生效，而不是"初始化返回成功"
+       * 就以为设上了（HAL 的返回值只代表寄存器写操作完成）。 */
+      if (RTC_GetDateTime(&y, &mo, &da, &hh, &mi, &ss, NULL) == HAL_OK)
+      {
+        printf("[RTC] init ok, now %04u-%02u-%02u %02u:%02u:%02u\r\n",
+               y, mo, da, hh, mi, ss);
+      }
+      else
+      {
+        printf("[RTC] init ok, but read back failed\r\n");
+      }
     }
   }
 

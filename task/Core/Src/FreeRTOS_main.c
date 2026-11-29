@@ -169,9 +169,7 @@ void task1(void *pvParameters)
     vTaskDelay(pdMS_TO_TICKS(1000)); /* 等系统和卡上电稳定 */
 
     /* ★ f_mount 必须保留：TH 任务里的 SD_Init() / SD_Record() 都依赖这次挂载，
-     *   删掉它记录会全部失败。本任务只负责挂载，不做文件读写。
-     *   RTC 打印已拆除（2026-11-28）：当时 MX_RTC_Init 未被调用，hrtc.Instance
-     *   为 NULL，读的是 0 地址别名区（Flash），得到固定的假时间 2000-01-23。 */
+     *   删掉它记录会全部失败。本任务只负责挂载，不做文件读写。 */
     fr = f_mount(&SDFatFS, (TCHAR const *)SDPath, 1);
     if (fr != FR_OK)
     {
@@ -182,17 +180,27 @@ void task1(void *pvParameters)
         printf("[SD] mount ok, TH 任务可以开始记录\r\n");
     }
 
-    /* RTC 打印：GetTime 只读寄存器；GetDate 会忙等 RSF，必须紧跟在 GetTime 之后 */
+    /* RTC 走时观察：每 5 秒打一行。RTC 由 LSE 独立计时，和 168MHz 主频、
+     * FreeRTOS tick 都无关，所以它走不走能反过来验证 LSE 是否真的起振。
+     * 统一走 RTC_GetDateTime()，顺序（GetTime→GetDate）在函数内部保证。 */
     for (;;)
     {
-        RTC_TimeTypeDef t;
-        RTC_DateTypeDef d;
+        static const char *const wd_name[] = {
+            "?", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
+        };
+        uint16_t y = 0;
+        uint8_t  mo = 0, da = 0, hh = 0, mi = 0, ss = 0, wd = 0;
 
-        HAL_RTC_GetTime(&hrtc, &t, RTC_FORMAT_BIN);
-        HAL_RTC_GetDate(&hrtc, &d, RTC_FORMAT_BIN);
-        printf("[RTC] %04u-%02u-%02u  %02u:%02u:%02u\r\n",
-               2000u + d.Year, d.Month, d.Date,
-               t.Hours, t.Minutes, t.Seconds);
+        if (RTC_GetDateTime(&y, &mo, &da, &hh, &mi, &ss, &wd) == HAL_OK)
+        {
+            printf("[RTC] %04u-%02u-%02u %02u:%02u:%02u %s\r\n",
+                   y, mo, da, hh, mi, ss,
+                   (wd <= 7u) ? wd_name[wd] : "?");
+        }
+        else
+        {
+            printf("[RTC] read fail\r\n");
+        }
 
         vTaskDelay(pdMS_TO_TICKS(5000));
     }

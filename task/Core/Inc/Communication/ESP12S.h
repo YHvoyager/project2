@@ -40,6 +40,23 @@ void       ESP_SendData(const uint8_t *data, uint16_t len); /* 透传态下行�
 uint8_t    ESP_TryHighBaud(void);                        /* 协商提速到 460800，失败回退 115200 */
 BaseType_t ESP12S_TaskCreate(void);
 
+/* ---------- 网络对时（SNTP） ----------
+ * 前提：WiFi 已连上（AT+CWJAP 成功），且在命令模式（不是透传态）。
+ * 时区固定按 UTC+8 取，返回的是本地时间，可直接灌进 RTC。 */
+
+/* 取一次网络时间。成功返回 ESP_OK 并填满 6 个出参 */
+esp_ret_t ESP_GetSntpTime(uint16_t *year, uint8_t *month, uint8_t *day,
+                          uint8_t *hour, uint8_t *minute, uint8_t *second);
+
+/* 取网络时间并写入 RTC。1 = 已写入；0 = 失败（RTC 保持原值） */
+uint8_t ESP_SyncRtcTime(void);
+
+/* ---------- 链路状态查询（给 UI 状态栏用，任意任务可调） ----------
+ * 状态在 ESP_ReadLine 里按 URC 实时更新，不依赖主循环的轮询结果，
+ * 所以掉线能立刻反映出来。 */
+uint8_t    ESP_IsWifiConnected(void); /* 1 = 已连上热点并拿到 IP */
+uint8_t    ESP_IsWifiTrying(void);    /* 1 = 正在连（CWJAP 还没结果） */
+
 /* ---------- 串口助手用的 UI 显示通道 ----------
  * ESP_ReadLine 每读到一行就镜像一份进环冲，LVGL 任务用 ESP_UiTake() 取走显示。
  * 不让 LVGL 直接读，是因为行拼装缓冲 s_line 是全局唯一的（两个读者会抢字符），
