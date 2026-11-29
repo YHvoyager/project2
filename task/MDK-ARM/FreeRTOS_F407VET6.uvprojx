@@ -1858,6 +1858,11 @@
               <FilePath>..\Core\Src\UI\custom_event.c</FilePath>
             </File>
             <File>
+              <FileName>status_bar.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\UI\status_bar.c</FilePath>
+            </File>
+            <File>
               <FileName>setup_ui.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Core\Inc\UI\setup_ui.h</FilePath>
@@ -1886,6 +1891,11 @@
               <FileName>lv_font_font_zh_16.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Core\Src\UI\fonts\lv_font_font_zh_16.c</FilePath>
+            </File>
+            <File>
+              <FileName>lv_font_status_16.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\UI\fonts\lv_font_status_16.c</FilePath>
             </File>
           </Files>
         </Group>
@@ -4940,6 +4950,11 @@
               <FilePath>..\Core\Src\UI\custom_event.c</FilePath>
             </File>
             <File>
+              <FileName>status_bar.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\UI\status_bar.c</FilePath>
+            </File>
+            <File>
               <FileName>setup_ui.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Core\Inc\UI\setup_ui.h</FilePath>
@@ -4968,6 +4983,11 @@
               <FileName>lv_font_font_zh_16.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Core\Src\UI\fonts\lv_font_font_zh_16.c</FilePath>
+            </File>
+            <File>
+              <FileName>lv_font_status_16.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\UI\fonts\lv_font_status_16.c</FilePath>
             </File>
           </Files>
         </Group>

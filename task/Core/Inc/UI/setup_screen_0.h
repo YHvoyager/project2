@@ -17,8 +17,9 @@ typedef struct {
     lv_obj_t *screen_0;
     lv_obj_t *tabview_58;
     lv_obj_t *tab_59;
-    lv_obj_t *switch_49;
     lv_obj_t *container_43;
+    lv_obj_t *Humi;
+    lv_obj_t *Temp;
     lv_obj_t *label_44;
     lv_obj_t *label_45;
     lv_obj_t *label_46;
@@ -27,6 +28,7 @@ typedef struct {
     lv_obj_t *tab_60;
     lv_obj_t *text_area_70;
     lv_obj_t *huanhang_button;
+    lv_obj_t *checkbox_77;
     lv_obj_t *label_69;
     lv_obj_t *Clear_button;
     lv_obj_t *label_67;

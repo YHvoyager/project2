@@ -2,6 +2,7 @@
 #include "LVGL/lv_port_indev.h"
 #include "UI/setup_ui.h" /* AnyUI 导出的界面入口 setup_ui() */
 #include "UI/custom_event.h"
+#include "UI/status_bar.h" /* 顶部状态栏：WiFi 图标 + 时间 */
 #include "APP/APP_TempHumiPoll.h"
 #include "Communication/ESP12S.h"
 #include <stdlib.h>
@@ -56,6 +57,11 @@ static void lvgl_task(void *pvParameters)
 
     /* ★ 必须在 setup_ui() 之后，界面对象这时候才存在 */
     ui_bind_objects();
+
+    /* 顶部状态栏。传 NULL = 自己挂到 lv_layer_top()：
+     * 不依赖 AnyUI 导出结构、不占 screen 的子对象序号，
+     * 以后你在 AnyUI 里加了容器，把这里换成 StatusBar_Init(那个容器) 即可。 */
+    StatusBar_Init(NULL);
 
     if (ui_temp_label && ui_humi_label && TH_bar)
     {
@@ -148,6 +154,37 @@ uint8_t APP_LVGL_TaskCreate(void)
  *        ├ text_area_63   send 输入    (4)  ← 发送输入
  *        └ keyboard_62                 (5)
  */
+/* 在 parent 的直接子对象里找第 n 个指定类型的对象（n 从 0 起，按创建顺序）。
+ *
+ * 为什么不用 lv_obj_get_child(parent, 固定序号)：
+ * AnyUI 一重新导出，只要在中间插了新控件（比如这次的 Humi/Temp 两个 chart），
+ * 后面所有同级的序号整体后移，绑定就全部错位。更坑的是 label 错绑到 label
+ * 上时 lv_obj_check_type 依然通过，校验拦不住 —— 现象是温度数字把"温度"
+ * 两个标题字盖掉，不报任何错。
+ *
+ * 按类型过滤后，序号只在"同类控件的先后顺序"里计数，
+ * 插 chart / 按钮 / 分隔线都不会影响。 */
+static lv_obj_t *child_of_class(lv_obj_t *parent, const lv_obj_class_t *cls, int32_t n)
+{
+    if (parent == NULL)
+        return NULL;
+
+    uint32_t cnt = lv_obj_get_child_count(parent);
+
+    for (uint32_t i = 0; i < cnt; i++)
+    {
+        lv_obj_t *c = lv_obj_get_child(parent, (int32_t)i);
+
+        if (lv_obj_check_type(c, cls))
+        {
+            if (n == 0)
+                return c;
+            n--;
+        }
+    }
+    return NULL;
+}
+
 static void ui_bind_objects(void)
 {
     lv_obj_t *scr     = lv_screen_active();
@@ -167,21 +204,45 @@ static void ui_bind_objects(void)
         tab_esp = lv_obj_get_child(content, 1);
     }
 
+    /* ---------- 文字颜色兜底 ----------
+     * 这次导出把 tabview 背景改成了深紫 0x4240a9，但生成的代码里没有一个
+     * lv_style_set_text_color，全部走 LVGL 默认的黑色 —— 深紫底 + 黑字基本看不清，
+     * 看起来就像"中文字体丢了"。其实字体没问题：lv_font_font_zh_16 还在工程里，
+     * lv_conf 的字体开关也没动，只是画出来的字和背景一个颜色。
+     *
+     * tab bar 按钮（PART_ITEMS）和深紫色的 tab_59 用白字；
+     * tab_60 是白底（tab_60_style 的 bg 是 0xffffff），必须改回黑字，否则白底白字。
+     * 治本的做法是回 AnyUI 里把文字颜色设好，这段只是兜底。
+     */
+    if (tabview != NULL)
+    {
+        lv_obj_set_style_text_color(tabview, lv_color_white(), LV_PART_MAIN);
+        lv_obj_set_style_text_color(tabview, lv_color_white(), LV_PART_ITEMS);
+    }
+    if (tab_esp != NULL)
+        lv_obj_set_style_text_color(tab_esp, lv_color_black(), LV_PART_MAIN);
+
     /* ---------- 温湿度页 ---------- */
     if (tab_th != NULL)
     {
         lv_obj_t *cont;
 
-        ui_led_switch = lv_obj_get_child(tab_th, 0); /* switch_49 */
-        if (ui_led_switch != NULL && !lv_obj_check_type(ui_led_switch, &lv_switch_class))
-            ui_led_switch = NULL;
+        /* ★ 新导出里 switch_49 被删掉了，tab_59 现在只有 container_43 一个子对象。
+         * 原来写死的 lv_obj_get_child(tab_th, 1) 会拿到 NULL，
+         * 于是下面整段绑定被跳过 → ui_temp_label 等全为 NULL →
+         * 温湿度刷新定时器压根没创建（现象：数字定住不动，串口也不报错）。
+         * 两个都改成按类型找，删掉 switch 也不会连带打死温湿度。 */
+        ui_led_switch = child_of_class(tab_th, &lv_switch_class, 0); /* 没有就是 NULL */
+        cont          = child_of_class(tab_th, &lv_obj_class, 0);    /* container_43 */
 
-        cont = lv_obj_get_child(tab_th, 1); /* container_43 */
         if (cont != NULL)
         {
-            ui_temp_label = lv_obj_get_child(cont, 2); /* label_46 */
-            ui_humi_label = lv_obj_get_child(cont, 3); /* label_47 */
-            TH_bar        = lv_obj_get_child(cont, 4); /* bar_48   */
+            /* container_43 里的 label 顺序：label_44(温度标题) → label_45(湿度标题)
+             *                                  → label_46(温度值)   → label_47(湿度值)
+             * 所以要的是第 2 个和第 3 个（0 基）。chart 插在最前面，不影响这个相对顺序。 */
+            ui_temp_label = child_of_class(cont, &lv_label_class, 2); /* label_46 温度值 */
+            ui_humi_label = child_of_class(cont, &lv_label_class, 3); /* label_47 湿度值 */
+            TH_bar        = child_of_class(cont, &lv_bar_class, 0);   /* bar_48 */
 
             if (ui_temp_label != NULL && !lv_obj_check_type(ui_temp_label, &lv_label_class))
                 ui_temp_label = NULL;
@@ -189,14 +250,44 @@ static void ui_bind_objects(void)
                 ui_humi_label = NULL;
             if (TH_bar != NULL && !lv_obj_check_type(TH_bar, &lv_bar_class))
                 TH_bar = NULL;
+
+            /* ---------- 布局微调：两列以容器中线对称 ----------
+             * AnyUI 里这几个是手摆的绝对坐标：
+             *   左列（温度标题 x=88 / 数值 x=83）中心约 104
+             *   右列（湿度标题 x=175 / 数值 x=170）中心约 191
+             *   容器 301 宽，中线在 150.5 —— 整体偏左，而且左右间距 87 也不对称。
+             * 这里统一改成"相对容器中线对齐"：-75 / +75，正好关于中线对称。
+             *
+             * 用 align 而不是写死坐标的关键原因：数值文本会从 "9.5" 变成 "-12.5"
+             * 甚至 "100.0"，宽度一直在变。写死 x 的话每变一次就左右抖一下，
+             * align 是按对象自身中心算的，宽度变了也稳稳对齐。
+             *
+             * 图表和进度条同理：原来左边留 16、右边留 45，看着偏左，改成居中。
+             */
+            {
+                lv_obj_t *ttl_t = child_of_class(cont, &lv_label_class, 0); /* label_44 温度标题 */
+                lv_obj_t *ttl_h = child_of_class(cont, &lv_label_class, 1); /* label_45 湿度标题 */
+                lv_obj_t *ch_h  = child_of_class(cont, &lv_chart_class, 0); /* Humi，下面那张 */
+                lv_obj_t *ch_t  = child_of_class(cont, &lv_chart_class, 1); /* Temp，上面那张 */
+
+                if (ttl_t)          lv_obj_align(ttl_t,        LV_ALIGN_TOP_MID, -75, 8);
+                if (ui_temp_label)  lv_obj_align(ui_temp_label, LV_ALIGN_TOP_MID, -75, 44);
+                if (ttl_h)          lv_obj_align(ttl_h,        LV_ALIGN_TOP_MID,  75, 8);
+                if (ui_humi_label)  lv_obj_align(ui_humi_label, LV_ALIGN_TOP_MID,  75, 44);
+                if (TH_bar)         lv_obj_align(TH_bar,        LV_ALIGN_TOP_MID,   0, 76);
+                if (ch_t)           lv_obj_align(ch_t,          LV_ALIGN_TOP_MID,   0, 115);
+                if (ch_h)           lv_obj_align(ch_h,          LV_ALIGN_TOP_MID,   0, 253);
+            }
         }
     }
 
     /* ---------- ESP12S 页 ---------- */
     if (tab_esp != NULL)
     {
-        ui_recv_area = lv_obj_get_child(tab_esp, 0); /* text_area_70 */
-        ui_send_area = lv_obj_get_child(tab_esp, 4); /* text_area_63 */
+        /* 这一页只有两个 textarea：第 0 个是 text_area_70（接收显示），
+         * 第 1 个是 text_area_63（发送输入）。中间夹着的按钮/复选框/键盘都不算。 */
+        ui_recv_area = child_of_class(tab_esp, &lv_textarea_class, 0); /* text_area_70 */
+        ui_send_area = child_of_class(tab_esp, &lv_textarea_class, 1); /* text_area_63 */
 
         if (ui_recv_area != NULL && !lv_obj_check_type(ui_recv_area, &lv_textarea_class))
             ui_recv_area = NULL;
@@ -204,9 +295,14 @@ static void ui_bind_objects(void)
             ui_send_area = NULL;
     }
 
-    printf("[UI] bind: temp=%p humi=%p bar=%p sw=%p send=%p recv=%p\r\n",
+    /* 顺带把温度 label 实际用的字体指针打出来：
+     * font 应该等于 zh16，不相等说明样式继承断了（中文会显示成方块/空白）；
+     * 两个都非 0 但屏幕上还是看不见字，那就是颜色问题，不是字体问题。 */
+    printf("[UI] bind: temp=%p humi=%p bar=%p sw=%p send=%p recv=%p font=%p zh16=%p\r\n",
            (void *)ui_temp_label, (void *)ui_humi_label, (void *)TH_bar,
-           (void *)ui_led_switch, (void *)ui_send_area, (void *)ui_recv_area);
+           (void *)ui_led_switch, (void *)ui_send_area, (void *)ui_recv_area,
+           (void *)(ui_temp_label ? lv_obj_get_style_text_font(ui_temp_label, LV_PART_MAIN) : NULL),
+           (void *)&lv_font_font_zh_16);
 }
 
 /* ---------------- 句柄导出 ---------------- */
