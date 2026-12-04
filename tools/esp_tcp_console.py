@@ -384,11 +384,47 @@ class App:
         self.fw_var.set("%s  (%d B)" % (os.path.basename(p), size))
         self.btn_ota.configure(state="normal" if self.client else "disabled")
 
+    def _wait_client(self, timeout):
+        """等一个连接出现（板子主动 CIPSTART 连进来）。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.client is not None:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _enter_ota_mode(self):
+        """检查当前连接是否可以直接发固件帧。
+
+        ★ 2026-12-04 改：OTA 入口已经搬到 MQTT。
+
+        以前：板子平时挂在 CIPMODE=0 的命令链路上，上位机往这条 TCP
+              发一行 "OTA"，板子 CIPCLOSE 掉再以 CIPMODE=1 重连，
+              新连进来的那条才是透传。
+
+        现在：MQTT 收到 "ota" → 板子主动断开 broker → CIPSTART 到本机
+              9000 → 直接以 CIPMODE=1 连进来。也就是上位机看到的这条
+              连接【本来就是透传连接】，既不需要、也无法再切换一次。
+
+        为什么旧做法现在有害：透传态下串口是纯数据管道，这里发出去的
+        "OTA\\r\\n" 会直接进 ESP_OTA_Feed()，帧头不是 AA55 就被丢弃；
+        板子不会断开，于是白等 10 秒超时、报"没能让板子进入透传"
+        —— 2026-12-04 那次卡住就是这个原因。
+        """
+        if self.client is None:
+            self.q.put(("ota_msg", "没有连接：先在 MQTT 发 ota，等板子主动连进来"))
+            return False
+
+        self.q.put(("ota_msg", "已是透传链路（MQTT 触发），直接发 START"))
+        return True
+
     def start_ota(self):
         if self.ota_busy:
             return
         if self.client is None:
-            messagebox.showinfo("还没连上", "板子还没连进来，先等状态栏显示【已连接】。")
+            messagebox.showinfo("还没连上",
+                                "板子还没连进来。\n\n给板子复位一次，它会自动连到本机 9000，"
+                                "然后在状态栏看到【已连接】再点发送。")
             return
         if not self.fw_path:
             messagebox.showinfo("没选固件", "先点【选择 .bin】。")
@@ -414,6 +450,11 @@ class App:
         size = len(fw)
         if size == 0:
             self._ota_end("文件是空的")
+            return
+
+        # ★ 先让板子切到透传模式，否则后面发的帧只会被当 +IPD 丢掉
+        if not self._enter_ota_mode():
+            self._ota_end("没能让板子进入透传")
             return
 
         crc = zlib.crc32(fw) & 0xFFFFFFFF

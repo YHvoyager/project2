@@ -53,3 +53,15 @@ task/MDK-ARM/Bootloader/
 task/MDK-ARM/build_*.log
 task/MDK-ARM/flash.log
 task/MDK-ARM/stlink_*.log
+
+# ===== 编译输出转储（Keil Build Output 窗口导出） =====
+task/MDK-ARM/build_out.txt
+
+# ===== Python（上位机脚本运行时生成） =====
+__pycache__/
+*.py[cod]
+*$py.class
+
+# ===== 文档临时备份（按日期命名的 _bak_YYYYMMDD） =====
+docs/_bak_*/
+
