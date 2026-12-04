@@ -65,3 +65,6 @@ __pycache__/
 # ===== 文档临时备份（按日期命名的 _bak_YYYYMMDD） =====
 docs/_bak_*/
 
+# ===== 本地凭证（真实值不进版本库，模板 wifi_config.h.example 要保留） =====
+task/Core/Inc/Communication/wifi_config.h
+

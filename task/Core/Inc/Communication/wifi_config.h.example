@@ -1,0 +1,19 @@
+#ifndef __WIFI_CONFIG_H__
+#define __WIFI_CONFIG_H__
+
+/* 复制本文件为同目录下的 wifi_config.h，填入你自己的热点/路由凭证。
+ *
+ * 为什么凭证要单独拆出来：
+ *   SSID/密码写进源码，一旦 push 到公开仓库就【永久留在 git 历史里】——
+ *   之后删除文件、再提交一次都没用，历史记录仍然翻得到。
+ *   所以真实值放在 wifi_config.h（已被 .gitignore 排除），
+ *   这个模板文件进版本库。
+ *
+ * Windows 移动热点注意：
+ *   热点开启后 PC 的地址固定是 192.168.137.1（对应 ESP_LINK.c 的 ESP_SRV_IP），
+ *   板子连上后会拿到 192.168.137.x 段的地址。 */
+
+#define ESP_WIFI_SSID "YOUR_WIFI_SSID"
+#define ESP_WIFI_PASS "YOUR_WIFI_PASSWORD"
+
+#endif /* __WIFI_CONFIG_H__ */

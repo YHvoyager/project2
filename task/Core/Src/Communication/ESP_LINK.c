@@ -19,8 +19,11 @@
 #include <stdio.h>
 #include <string.h>
 
-#define ESP_WIFI_SSID "XIE_PC"
-#define ESP_WIFI_PASS "12345678"
+/* ★ WiFi 凭证不写在这里：写进源码一 push 到公开仓库，密码就永久留在
+ *   git 历史里，删文件也删不掉。
+ *   真实值放在 Communication/wifi_config.h（已 .gitignore），
+ *   新环境把 wifi_config.h.example 复制一份填好即可。 */
+#include "Communication/wifi_config.h"
 
 #define ESP_SRV_IP   "192.168.137.1" /* Windows 移动热点里 PC 永远是 .1 */
 #define ESP_SRV_PORT 9000
