@@ -488,6 +488,51 @@
               <FilePath>..\Core\Inc\Communication\ESP12S.h</FilePath>
             </File>
             <File>
+              <FileName>ESP_SNTP.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\Communication\ESP_SNTP.c</FilePath>
+            </File>
+            <File>
+              <FileName>ESP_SNTP.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\Communication\ESP_SNTP.h</FilePath>
+            </File>
+            <File>
+              <FileName>ESP_AT.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\Communication\ESP_AT.c</FilePath>
+            </File>
+            <File>
+              <FileName>ESP_AT.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\Communication\ESP_AT.h</FilePath>
+            </File>
+            <File>
+              <FileName>ESP_LINK.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\Communication\ESP_LINK.c</FilePath>
+            </File>
+            <File>
+              <FileName>ESP_LINK.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\Communication\ESP_LINK.h</FilePath>
+            </File>
+            <File>
+              <FileName>ESP_NET_STATE.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\Communication\ESP_NET_STATE.h</FilePath>
+            </File>
+            <File>
+              <FileName>AT.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\Communication\AT.c</FilePath>
+            </File>
+            <File>
+              <FileName>AT.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\Communication\AT.h</FilePath>
+            </File>
+            <File>
               <FileName>W25Q16.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\Core\Src\Communication\W25Q16.c</FilePath>
@@ -1912,6 +1957,11 @@
               <FileType>1</FileType>
               <FilePath>..\Core\Src\APP\APP_TempHumiPoll.c</FilePath>
             </File>
+            <File>
+              <FileName>APP_MQTT.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\Core\Src\APP\APP_MQTT.c</FilePath>
+            </File>
           </Files>
         </Group>
         <Group>
@@ -1926,6 +1976,11 @@
               <FileName>APP_TempHumiPoll.h</FileName>
               <FileType>5</FileType>
               <FilePath>..\Core\Inc\APP\APP_TempHumiPoll.h</FilePath>
+            </File>
+            <File>
+              <FileName>APP_MQTT.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\Core\Inc\APP\APP_MQTT.h</FilePath>
             </File>
           </Files>
         </Group>
