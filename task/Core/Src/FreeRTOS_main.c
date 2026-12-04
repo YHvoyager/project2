@@ -9,6 +9,7 @@
 #include "Communication/W5500.h"
 #include "APP/APP_LVGL.h"
 #include "Communication/ESP12S.h"
+#include "Communication/ESP_NET_STATE.h" /* g_net：WiFi/TCP/MQTT/OTA 状态 */
 #include "Communication/W25Q16.h"
 #include "spi.h"
 #include "Utils/CRC32.h"
@@ -20,6 +21,7 @@
 #include "sdio.h"
 #include "Utils/SD.h"
 #include "rtc.h"
+#include "APP/APP_MQTT.h"
 
 /* 启动任务的配置 */
 #define START_TASK_STACK 256
@@ -35,6 +37,13 @@ TaskHandle_t task1_handle;
 StackType_t task1_stack[TASK1_STACK]; // 静态任务的任务栈以数组存储
 StaticTask_t task1_tcb;               // 静态任务的TCB结构体类型
 static void task1(void *pvParameters);
+
+#define MQTT_STACK 768
+#define MQTT_PRIORITY 1
+TaskHandle_t mqtt_handle;
+StackType_t mqtt_stack[MQTT_STACK]; // 静态任务的任务栈以数组存储
+StaticTask_t mqtt_tcb;              // 静态任务的TCB结构体类型
+static void MQTT_Task(void *pvParameters);
 
 // 静态创建方式,需要手动指定两个特殊任务的资源
 /* 空闲任务的配置 */
@@ -102,34 +111,19 @@ void start_task(void *pvParameters)
     /* 创建任务 */
 
     TempumiPoll_status = TempHumiPoll_TaskCreate();
-    if (TempumiPoll_status == pdPASS)
-    {
-        printf("[TH] task create success\r\n");
-    }
-    else
-    {
+    if (TempumiPoll_status != pdPASS)
         printf("[TH] task create fail\r\n");
-    }
 
     W5500_Task_status = W5500_TaskCreate();
-    if (W5500_Task_status == pdPASS)
-    {
-        printf("[W5500_Task] task create success\r\n");
-    }
-    else
-    {
+    if (W5500_Task_status != pdPASS)
         printf("[W5500_Task] task create fail\r\n");
-    }
 
-    if (APP_LVGL_TaskCreate() == pdPASS)
-        printf("[LVGL] task create success\r\n");
-    else
+    if (APP_LVGL_TaskCreate() != pdPASS)
         printf("[LVGL] task create fail\r\n");
 
-    if (ESP12S_TaskCreate() == pdPASS)
-        printf("[ESP] task create success\r\n");
-    else
+    if (ESP12S_TaskCreate() != pdPASS)
         printf("[ESP] task create fail\r\n");
+
 #if 0
     // if (SDTest_TaskCreate() == pdPASS)
     //     printf("[SD] task create success\r\n");
@@ -145,6 +139,15 @@ void start_task(void *pvParameters)
         (UBaseType_t)TASK1_PRIORITY, // 任务优先级
         (StackType_t *)task1_stack,  // 任务栈的地址  我们创建的任务栈(数组存储)的地址
         (StaticTask_t *)&task1_tcb); // 我们创建的tcb的地址
+
+    mqtt_handle = xTaskCreateStatic(
+        (TaskFunction_t)MQTT_Task,
+        (char *)"mqtt",
+        (configSTACK_DEPTH_TYPE)MQTT_STACK,
+        (void *)NULL,
+        (UBaseType_t)MQTT_PRIORITY, // 任务优先级
+        (StackType_t *)mqtt_stack,  // 任务栈的地址  我们创建的任务栈(数组存储)的地址
+        (StaticTask_t *)&mqtt_tcb); // 我们创建的tcb的地址
 
     /* 完成任务创建后，先恢复中断和调度，再删除启动任务。 */
     taskEXIT_CRITICAL();
@@ -178,12 +181,10 @@ void task1(void *pvParameters)
     }
     else
     {
-        printf("[SD] mount ok, TH 任务可以开始记录\r\n");
-
         /* 校验表头：格式对就继续追加；不对（旧版 CSV / 没表头）就归档旧文件重建 */
         if (SD_Init() == HAL_OK)
         {
-            printf("[SD] record.txt ready: %s\r\n", SD_RECORD_COLS);
+            printf("[SD] record.txt ready\r\n");
         }
         else
         {
@@ -191,28 +192,107 @@ void task1(void *pvParameters)
         }
     }
 
-    /* RTC 走时观察：每 5 秒打一行。RTC 由 LSE 独立计时，和 168MHz 主频、
-     * FreeRTOS tick 都无关，所以它走不走能反过来验证 LSE 是否真的起振。
-     * 统一走 RTC_GetDateTime()，顺序（GetTime→GetDate）在函数内部保证。 */
     for (;;)
     {
-        static const char *const wd_name[] = {
-            "?", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"
-        };
-        uint16_t y = 0;
-        uint8_t  mo = 0, da = 0, hh = 0, mi = 0, ss = 0, wd = 0;
-
-        if (RTC_GetDateTime(&y, &mo, &da, &hh, &mi, &ss, &wd) == HAL_OK)
-        {
-            printf("[RTC] %04u-%02u-%02u %02u:%02u:%02u %s\r\n",
-                   y, mo, da, hh, mi, ss,
-                   (wd <= 7u) ? wd_name[wd] : "?");
-        }
-        else
-        {
-            printf("[RTC] read fail\r\n");
-        }
-
         vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
+//
+// @简介：可中断的长等待
+// @note  把总时长切成 200 ms 的小片，每片开头检查一次 OTA 请求。
+//        直接用 vTaskDelay(5000) 的话，MQTT 收到 "ota" 之后最坏要白等
+//        5 秒才轮到本任务去断 MQTT —— 而这段时间 ESP 任务已经在那边
+//        CIPSTART 撞墙、失败、再退避 5 秒，OTA 光等就废掉十秒。
+//
+static void mqtt_wait_interruptible(uint32_t total_ms)
+{
+    while (total_ms > 0u)
+    {
+        uint32_t step;
+
+        if (g_net.ota_mode)
+            return; /* OTA 来了，立刻让出循环去处理 */
+
+        step = (total_ms > 200u) ? 200u : total_ms;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        total_ms -= step;
+    }
+}
+
+//
+// @简介：MQTT 业务任务
+// @note  只做四件事：让路、断链、连接、发布。
+//        连接状态一律以 g_net.mqtt_ok 为准 —— 它由两处维护：
+//          · MQTT_Connect() 收到 AT+MQTTCONN 的 OK 时置 1
+//          · ESP_ReadLine() 收到 +MQTTDISCONNECTED / WIFI DISCONNECT 时清 0
+//        这里不再另存 s_mqtt_ready，避免"两份状态各说各话"。
+//
+static void MQTT_Task(void *pvParameters)
+{
+    uint8_t pub_fail = 0u;
+
+    (void)pvParameters;
+
+    for (;;)
+    {
+        /* ① OTA 请求：必须【主动】断开 MQTT，不能只是停手。
+         *    只把 mqtt_ok 清零、一条指令都不发的话，ESP 那边的 MQTT 会话
+         *    还占着 socket 不放，紧接着 ESP 任务 CIPMUX/CIPSTART 就失败；
+         *    就算连上了，透传态下 MQTT 的 "+MQTTSUBRECV:..." 文本也会混进
+         *    固件二进制流，把 OTA 帧结构冲烂。 */
+        if (g_net.ota_mode)
+        {
+            if (g_net.mqtt_ok)
+            {
+                printf("[MQTT] OTA mode: releasing broker link\r\n");
+                (void)MQTT_Disconnect();
+            }
+            g_net.mqtt_ok = 0u;
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+
+        /* ② WiFi 没通：什么也做不了，歇一秒再看。 */
+        if (!ESP_IsWifiConnected())
+        {
+            g_net.mqtt_ok = 0u;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+
+        /* ② 没连上就去连。失败路径【必须】有 vTaskDelay ——
+         *    同优先级的任务在失败时若直接 continue，会把 CPU 转圈吃光，
+         *    别的任务永远轮不到（ESP 任务当初就栽在这条上）。 */
+        if (!g_net.mqtt_ok)
+        {
+            if (MQTT_Connect() == ESP_OK)
+            {
+                (void)MQTT_Subscribe();
+            }
+            else
+            {
+                printf("[MQTT] retry in %u ms\r\n", (unsigned)MQTT_PUB_PERIOD_MS);
+            }
+            mqtt_wait_interruptible(MQTT_PUB_PERIOD_MS);
+            continue;
+        }
+
+        /* ③ 链路有效：发一轮温湿度。 */
+        if (MQTT_PublishTH() == ESP_OK)
+        {
+            pub_fail = 0u;
+        }
+        else if (++pub_fail >= 3u)
+        {
+            /* 连续 3 次发不出去，说明这条链路实际已经废了（broker 静默丢弃、
+             * 或者模块内部状态乱了），但 mqtt_ok 还挂着 1 —— 那种状态下
+             * 任务会永远停在"看着已连接、实际发不出去"。
+             * 清标志，让下一轮走重连。 */
+            printf("[MQTT] 3x pub fail, force reconnect\r\n");
+            g_net.mqtt_ok = 0u;
+            pub_fail = 0u;
+        }
+        mqtt_wait_interruptible(MQTT_PUB_PERIOD_MS);
     }
 }
