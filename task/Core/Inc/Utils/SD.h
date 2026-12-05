@@ -37,8 +37,46 @@ uint8_t BSP_SD_WriteBlocks(uint32_t *pData, uint32_t WriteAddr,
  * 太早调 f_stat 会返回 FR_NOT_READY，表头就永远写不上。 */
 HAL_StatusTypeDef SD_Init(void);
 
+/* 追加一条记录。
+ * ★ 参数是 ×10 定点整数，不是 float —— 本工程勾了 MicroLIB，
+ *   microlib 的 printf 家族不支持 %f，"%.1f" 会静默输出空/乱码，
+ *   写进卡里的数值列就是坏的，还不报错。整数拼接绕开这个坑。
+ *   例：Temp=264 / Humi=392 → 写 "26.4,39.2"；Temp=-101 → "-10.1" */
 uint8_t SD_Record(const char *date_str, const char *time_str,
-                  float Temp, float Humi);
+                  int16_t Temp_x10, int16_t Humi_x10);
+
+/* 从 TH_Value_t 取时间戳并落盘，内部转调 SD_Record() */
 uint8_t DataRecord(TH_Value_t *value);
+
+/* ---------------- 最近记录（内存环，供 UI 折线图） ----------------
+ * TH 任务每分钟把均值推进环里；上电时 SD_HistoryLoad() 从 record.txt
+ * 尾部补最近 30 条，所以重新烧录后不用等一分钟就能看到历史趋势。
+ * 文件读写在 SD/采集任务一侧完成，LVGL 任务只读快照，
+ * 避免两个任务同时操作 FatFs。
+ */
+#define SD_HISTORY_CAP 30u
+
+typedef struct
+{
+    int16_t Temp_x10; /* 温度 ×10 */
+    int16_t Humi_x10; /* 湿度 ×10 */
+    uint8_t hh;       /* 0~23，time_valid=0 时无意义 */
+    uint8_t mm;       /* 0~59 */
+    uint8_t time_valid; /* 1=RTC 时间可用 */
+    uint8_t rsv;
+} SD_HistoryItem_t;
+
+/* 追加一条到内存环（读 RTC 填时间）。每分钟调用一次。 */
+void SD_HistoryPush(int16_t Temp_x10, int16_t Humi_x10);
+
+/* 上电挂载 + SD_Init 成功后调用：从 record.txt 尾部读最近 max_points 条，
+ * 覆盖内存环。返回实际读到的条数（0 = 没历史/读取失败）。 */
+uint32_t SD_HistoryLoad(uint32_t max_points);
+
+/* 每次环内容变化 +1，UI 轮询它判断是否需要重画 */
+uint32_t SD_HistoryVersion(void);
+
+/* 取最新 max_points 条（从旧到新）。返回条数，可跨任务调用。 */
+uint32_t SD_HistorySnapshot(SD_HistoryItem_t *out, uint32_t max_points);
 
 #endif

@@ -4,6 +4,7 @@
 #include "UI/custom_event.h"
 #include "UI/status_bar.h" /* 顶部状态栏：WiFi 图标 + 时间 */
 #include "APP/APP_TempHumiPoll.h"
+#include "Utils/SD.h" /* SD_History*：折线图数据源（每分钟均值） */
 #include "Communication/ESP12S.h"
 #include <stdlib.h>
 #include <string.h>
@@ -30,8 +31,8 @@ static lv_obj_t *ui_recv_area;  /* text_area_70 接收显示 */
  * 不设上限跑一晚上就把 LVGL 的堆吃光了（现象：界面突然局部不刷新）。 */
 #define UI_RECV_TEXT_MAX 800
 
-static uint32_t s_last_cycle;  // 上次循环时间
-static uint32_t s_phase_start; // 上次循环开始时间
+static uint32_t s_last_cycle;  // 上次采集序号（TH_Value_t.count）
+static uint32_t s_phase_start; // 本采集周期起点，用于进度条倒计时
 
 static void ui_data_timer_cb(lv_timer_t *timer);
 static void ui_esp_rx_timer_cb(lv_timer_t *timer);
@@ -185,6 +186,464 @@ static lv_obj_t *child_of_class(lv_obj_t *parent, const lv_obj_class_t *cls, int
     return NULL;
 }
 
+/* ============================================================
+ * 温湿度趋势图（数据来自 SD 卡的分钟均值）
+ *
+ * AnyUI 在 container_43 里预留了两张 lv_chart，生成代码里塞的是 12 个
+ * 示例点（10,20,...,70），上电会看到一条斜线。这里把序列换到自己的
+ * 30 点窗口，数据源不再是 2 秒一次的实时值，而是：
+ *   · 上电时从 record.txt 尾部读最近 30 条（每分钟一条）；
+ *   · 运行中每分钟把新的均值推进 RAM 历史环，UI 按版本号重画。
+ * 这样重新烧录后不用等一分钟，就能直接看到最近半小时的趋势。
+ *
+ * 点击某一点：图表自身会发 LV_EVENT_VALUE_CHANGED，回调里用
+ * lv_chart_get_pressed_point() 取索引，把该点的时间和数值显示在图上
+ * 的小浮窗里，4 秒后自动隐藏。
+ *
+ * 自动缩放 Y 轴：传感器是 ×10 定点，若温度固定 -40~80℃，129px 高的
+ * 图里 1℃ 只有 1px，室内 0.1~0.5℃ 的变化会被压成直线。这里每次
+ * 重画按窗口内有效值重算量程，并保留最小跨度 + 刻度吸附。
+ * ============================================================ */
+#define UI_TREND_POINTS 30u /* 30 点 × 1 分钟 = 最近 30 分钟 */
+
+/* 硬边界：和采集任务的校验门限一致，Y 轴不越出物理量程 */
+#define UI_TREND_TEMP_HARD_MIN (-400) /* -40.0 ℃ ×10 */
+#define UI_TREND_TEMP_HARD_MAX 800    /*  80.0 ℃ ×10 */
+#define UI_TREND_HUMI_HARD_MIN 0
+#define UI_TREND_HUMI_HARD_MAX 1000 /* 100.0 %RH ×10 */
+
+/* 最小可视跨度与刻度吸附步长（×10 定点） */
+#define UI_TREND_TEMP_MIN_SPAN 50  /* 5.0 ℃ */
+#define UI_TREND_TEMP_STEP     5   /* 0.5 ℃ */
+#define UI_TREND_HUMI_MIN_SPAN 100 /* 10.0 %RH */
+#define UI_TREND_HUMI_STEP     10  /* 1.0 %RH */
+
+/* 每个点的采样时间，给点击浮窗用 */
+typedef struct
+{
+    uint8_t hh;
+    uint8_t mm;
+    uint8_t valid;
+} ui_trend_time_t;
+
+typedef struct
+{
+    lv_obj_t *chart;
+    lv_chart_series_t *series;
+    int32_t *points;         /* 外部缓冲，长度必须是 UI_TREND_POINTS */
+    ui_trend_time_t *times;  /* 和 points 同下标的采样时间 */
+    lv_obj_t *tip;           /* 点击数值浮窗，挂在 chart 下 */
+    uint32_t tip_hide_at;    /* lv_tick 到期时间 */
+    uint8_t humi;            /* 1=取 Humi_x10，0=取 Temp_x10 */
+    uint8_t range_fitted;    /* 第一次有历史数据后强制贴合一次量程 */
+    int32_t hard_min;
+    int32_t hard_max;
+    int32_t min_span;
+    int32_t step;
+    int32_t range_min;
+    int32_t range_max;
+} ui_trend_t;
+
+static int32_t s_temp_points[UI_TREND_POINTS];
+static int32_t s_humi_points[UI_TREND_POINTS];
+static ui_trend_time_t s_temp_times[UI_TREND_POINTS];
+static ui_trend_time_t s_humi_times[UI_TREND_POINTS];
+static SD_HistoryItem_t s_hist_items[UI_TREND_POINTS];
+static uint32_t s_hist_version_seen;
+static ui_trend_t s_temp_trend;
+static ui_trend_t s_humi_trend;
+
+static void ui_trend_chart_event_cb(lv_event_t *e);
+
+/* 向下/向上取整到 step 的整数倍。C 的整除向零截断，
+ * 负温度直接用会往 0 偏，所以单独处理余数。 */
+static int32_t ui_trend_floor(int32_t v, int32_t step)
+{
+    int32_t q = v / step;
+
+    if ((v % step) != 0 && v < 0)
+        q--;
+    return q * step;
+}
+
+static int32_t ui_trend_ceil(int32_t v, int32_t step)
+{
+    int32_t q = v / step;
+
+    if ((v % step) != 0 && v > 0)
+        q++;
+    return q * step;
+}
+
+/* 把 chart 接到固定长度的外部缓冲上，并清空示例数据。
+ *
+ * 顺序很重要：先 set_ext_y_array 再 set_point_count。
+ * 生成代码里序列还指着 12 点的 value_array_1/2，如果先把点数改成 30，
+ * chart 就会按 30 点去读那个 12 点数组（越界）；先换缓冲、后改点数，
+ * 两个数组长度始终和 point_cnt 一致。
+ *
+ * 用 CIRCULAR 模式只是为了让绘图固定按数组下标 0..29 取点，
+ * 实际数据由 ui_trend_load() 一次性重写；这样点击到的屏幕序号
+ * 就是数组下标，不用再去算 start_point。 */
+static void ui_trend_bind(ui_trend_t *t, lv_obj_t *chart, int32_t *points,
+                          ui_trend_time_t *times, uint8_t humi,
+                          int32_t hard_min, int32_t hard_max,
+                          int32_t min_span, int32_t step,
+                          int32_t init_min, int32_t init_max,
+                          lv_color_t color)
+{
+    if (t == NULL || chart == NULL || points == NULL || times == NULL)
+        return;
+    if (!lv_obj_check_type(chart, &lv_chart_class))
+        return;
+
+    t->series = lv_chart_get_series_next(chart, NULL);
+    if (t->series == NULL)
+        return;
+
+    t->chart = chart;
+    t->points = points;
+    t->times = times;
+    t->humi = humi;
+    t->tip = NULL;
+    t->tip_hide_at = 0u;
+    t->range_fitted = 0u;
+    t->hard_min = hard_min;
+    t->hard_max = hard_max;
+    t->min_span = min_span;
+    t->step = step;
+    t->range_min = init_min;
+    t->range_max = init_max;
+
+    lv_chart_set_type(chart, LV_CHART_TYPE_LINE);
+    lv_chart_set_ext_y_array(chart, t->series, points);
+    lv_chart_set_point_count(chart, UI_TREND_POINTS);
+    lv_chart_set_all_value(chart, t->series, LV_CHART_POINT_NONE);
+    lv_chart_set_update_mode(chart, LV_CHART_UPDATE_MODE_CIRCULAR);
+    lv_chart_set_div_line_count(chart, 4, 4);
+    lv_chart_set_range(chart, LV_CHART_AXIS_PRIMARY_Y, init_min, init_max);
+    lv_chart_set_series_color(chart, t->series, color);
+
+    /* 30 个点如果都画默认的 8px 圆点会连成一串珠子；
+     * 缩成 3px 小点：折线更干净，第一个采样点也能看见。 */
+    lv_obj_set_style_line_width(chart, 2, LV_PART_ITEMS);
+    lv_obj_set_style_size(chart, 3, 3, LV_PART_INDICATOR);
+
+    /* chart 默认不可点击；加上才能收到 PRESSED → VALUE_CHANGED */
+    lv_obj_add_flag(chart, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(chart, ui_trend_chart_event_cb,
+                        LV_EVENT_VALUE_CHANGED, t);
+
+    /* 点击浮窗：平时隐藏，回调里改文字/位置后再显示 */
+    t->tip = lv_label_create(chart);
+    if (t->tip != NULL)
+    {
+        lv_obj_add_flag(t->tip, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(t->tip, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_style_bg_opa(t->tip, LV_OPA_90, 0);
+        lv_obj_set_style_bg_color(t->tip, lv_color_hex(0x1f2937), 0);
+        lv_obj_set_style_text_color(t->tip, lv_color_white(), 0);
+        lv_obj_set_style_radius(t->tip, 4, 0);
+        lv_obj_set_style_pad_all(t->tip, 4, 0);
+        lv_obj_set_style_border_width(t->tip, 0, 0);
+        lv_obj_set_style_text_font(t->tip, &lv_font_montserrat_14, 0);
+    }
+}
+
+/* 按当前窗口内的有效点重算 Y 轴量程。
+ *
+ * 正常情况下只有两种情况真的改量程：
+ *   1) 数据跑到当前量程外（必须扩）；
+ *   2) 当前量程比"需要的跨度"大了一倍以上（老极值滚出窗口后收回来）。
+ * 第一次载入历史时 force=1，直接贴合，避免沿用占位量程。
+ * 其余时候保持不变，免得每分钟整体跳一下。 */
+static void ui_trend_autoscale(ui_trend_t *t, uint8_t force)
+{
+    int32_t vmin = 0;
+    int32_t vmax = 0;
+    uint8_t found = 0u;
+    uint32_t i;
+
+    if (t == NULL || t->chart == NULL || t->points == NULL)
+        return;
+
+    for (i = 0u; i < UI_TREND_POINTS; i++)
+    {
+        int32_t v = t->points[i];
+
+        if (v == LV_CHART_POINT_NONE)
+            continue;
+
+        if (found == 0u)
+        {
+            vmin = v;
+            vmax = v;
+            found = 1u;
+        }
+        else if (v < vmin)
+        {
+            vmin = v;
+        }
+        else if (v > vmax)
+        {
+            vmax = v;
+        }
+    }
+
+    if (found == 0u)
+        return; /* 全是空点：保持上一次量程 */
+
+    /* 数据跨度两侧留一点余量，但不小于最小可视跨度 */
+    int32_t margin = t->min_span / 10;
+    int32_t span;
+
+    if (margin < t->step)
+        margin = t->step;
+
+    span = (vmax - vmin) + margin * 2;
+    if (span < t->min_span)
+        span = t->min_span;
+
+    int32_t center = (vmin + vmax) / 2;
+    int32_t lo = center - span / 2;
+    int32_t hi = lo + span;
+
+    /* 先把窗口整体推进硬边界，再吸附刻度，避免在边界处只剩半截量程 */
+    if (lo < t->hard_min)
+    {
+        hi += t->hard_min - lo;
+        lo = t->hard_min;
+    }
+    if (hi > t->hard_max)
+    {
+        lo -= hi - t->hard_max;
+        hi = t->hard_max;
+    }
+    if (lo < t->hard_min)
+        lo = t->hard_min;
+
+    lo = ui_trend_floor(lo, t->step);
+    hi = ui_trend_ceil(hi, t->step);
+
+    if (lo < t->hard_min)
+        lo = t->hard_min;
+    if (hi > t->hard_max)
+        hi = t->hard_max;
+    if (hi <= lo)
+        return;
+
+    if ((force != 0u) || (vmin < t->range_min) || (vmax > t->range_max) ||
+        ((t->range_max - t->range_min) > span * 2))
+    {
+        t->range_min = lo;
+        t->range_max = hi;
+        t->range_fitted = 1u;
+        lv_chart_set_range(t->chart, LV_CHART_AXIS_PRIMARY_Y, lo, hi);
+    }
+}
+
+/* 把一份历史快照装进 chart：旧的在前，新的在右。
+ * 不足 30 条时右对齐，左边留空，新记录继续从右侧生长。 */
+static void ui_trend_load(ui_trend_t *t, const SD_HistoryItem_t *items,
+                          uint32_t count)
+{
+    uint32_t i, n;
+
+    if (t == NULL || t->chart == NULL || t->series == NULL ||
+        t->points == NULL || t->times == NULL || items == NULL)
+    {
+        return;
+    }
+
+    n = (count > UI_TREND_POINTS) ? UI_TREND_POINTS : count;
+
+    for (i = 0u; i < UI_TREND_POINTS; i++)
+    {
+        t->points[i] = LV_CHART_POINT_NONE;
+        t->times[i].valid = 0u;
+    }
+
+    for (i = 0u; i < n; i++)
+    {
+        const SD_HistoryItem_t *it = &items[count - n + i];
+        uint32_t dst = UI_TREND_POINTS - n + i;
+
+        t->points[dst] = (int32_t)(t->humi ? it->Humi_x10 : it->Temp_x10);
+        t->times[dst].hh = it->hh;
+        t->times[dst].mm = it->mm;
+        t->times[dst].valid = it->time_valid;
+    }
+
+    /* 保证屏幕从左到右就是数组下标 0..29，点击回调可以直接用 */
+    lv_chart_set_x_start_point(t->chart, t->series, 0u);
+    ui_trend_autoscale(t, (uint8_t)(t->range_fitted == 0u));
+    lv_chart_refresh(t->chart);
+
+    if (t->tip != NULL)
+    {
+        lv_obj_add_flag(t->tip, LV_OBJ_FLAG_HIDDEN); /* 数据变了，旧浮窗作废 */
+    }
+}
+
+/* 历史环版本变了才重画（一分钟最多一次） */
+static void ui_trend_sync_history(void)
+{
+    uint32_t ver = SD_HistoryVersion();
+    uint32_t count;
+
+    if (ver == s_hist_version_seen)
+    {
+        return;
+    }
+    s_hist_version_seen = ver;
+
+    count = SD_HistorySnapshot(s_hist_items, UI_TREND_POINTS);
+    ui_trend_load(&s_temp_trend, s_hist_items, count);
+    ui_trend_load(&s_humi_trend, s_hist_items, count);
+}
+
+/* 点击图上的点：显示"时间 + 数值"浮窗，4 秒后自动隐藏。
+ * 索引来自 chart 自身的按下检测（get_index_from_x），
+ * 比在回调里自己换算触摸坐标更准，也自动兼容内边距。 */
+static void ui_trend_chart_event_cb(lv_event_t *e)
+{
+    ui_trend_t *t = (ui_trend_t *)lv_event_get_user_data(e);
+    uint32_t idx;
+    int32_t value;
+    int32_t w, h, px, py, tw, th, tx, ty;
+    char text[32];
+
+    if (t == NULL || t->chart == NULL || t->tip == NULL ||
+        t->series == NULL || t->points == NULL || t->times == NULL)
+    {
+        return;
+    }
+
+    idx = lv_chart_get_pressed_point(t->chart);
+    if (idx >= UI_TREND_POINTS)
+    {
+        return; /* LV_CHART_POINT_NONE：没按在任何点上 */
+    }
+
+    value = t->points[idx];
+    if (value == LV_CHART_POINT_NONE)
+    {
+        return; /* 空白槽（历史不足 30 条时的左半边） */
+    }
+
+    if (t->times[idx].valid != 0u)
+    {
+        if (t->humi != 0u)
+        {
+            (void)snprintf(text, sizeof(text), "%02u:%02u  %d.%d %%",
+                           (unsigned)t->times[idx].hh,
+                           (unsigned)t->times[idx].mm,
+                           (int)(value / 10), (int)(value % 10));
+        }
+        else if (value < 0)
+        {
+            (void)snprintf(text, sizeof(text), "%02u:%02u  -%d.%d C",
+                           (unsigned)t->times[idx].hh,
+                           (unsigned)t->times[idx].mm,
+                           (int)((-value) / 10), (int)((-value) % 10));
+        }
+        else
+        {
+            (void)snprintf(text, sizeof(text), "%02u:%02u  %d.%d C",
+                           (unsigned)t->times[idx].hh,
+                           (unsigned)t->times[idx].mm,
+                           (int)(value / 10), (int)(value % 10));
+        }
+    }
+    else
+    {
+        if (t->humi != 0u)
+        {
+            (void)snprintf(text, sizeof(text), "--:--  %d.%d %%",
+                           (int)(value / 10), (int)(value % 10));
+        }
+        else if (value < 0)
+        {
+            (void)snprintf(text, sizeof(text), "--:--  -%d.%d C",
+                           (int)((-value) / 10), (int)((-value) % 10));
+        }
+        else
+        {
+            (void)snprintf(text, sizeof(text), "--:--  %d.%d C",
+                           (int)(value / 10), (int)(value % 10));
+        }
+    }
+
+    lv_label_set_text(t->tip, text);
+    lv_obj_remove_flag(t->tip, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_update_layout(t->tip);
+
+    w = lv_obj_get_content_width(t->chart);
+    h = lv_obj_get_content_height(t->chart);
+    if ((w <= 0) || (h <= 0) || (t->range_max <= t->range_min))
+    {
+        return;
+    }
+
+    px = (int32_t)(((int64_t)w * (int32_t)idx) /
+                   (int32_t)(UI_TREND_POINTS - 1u));
+    py = h - (int32_t)(((int64_t)(value - t->range_min) * h) /
+                       (t->range_max - t->range_min));
+    if (py < 0)
+    {
+        py = 0;
+    }
+    if (py > h)
+    {
+        py = h;
+    }
+
+    tw = lv_obj_get_width(t->tip);
+    th = lv_obj_get_height(t->tip);
+    tx = px - tw / 2;
+    ty = py - th - 5;
+    if (tx < 0)
+    {
+        tx = 0;
+    }
+    if (tx > (w - tw))
+    {
+        tx = w - tw;
+    }
+    if (ty < 0)
+    {
+        ty = py + 5; /* 点太靠上：浮窗改到点下方 */
+    }
+    if (ty > (h - th))
+    {
+        ty = h - th;
+    }
+    if (ty < 0)
+    {
+        ty = 0;
+    }
+    lv_obj_set_pos(t->tip, tx, ty);
+
+    t->tip_hide_at = lv_tick_get() + 4000u;
+}
+
+/* 在 33ms 的 UI 定时器里顺手收浮窗，不需要额外定时器 */
+static void ui_trend_tip_tick(ui_trend_t *t, uint32_t now)
+{
+    if (t == NULL || t->tip == NULL)
+    {
+        return;
+    }
+    if (lv_obj_has_flag(t->tip, LV_OBJ_FLAG_HIDDEN))
+    {
+        return;
+    }
+    if ((int32_t)(now - t->tip_hide_at) >= 0)
+    {
+        lv_obj_add_flag(t->tip, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void ui_bind_objects(void)
 {
     lv_obj_t *scr     = lv_screen_active();
@@ -270,6 +729,17 @@ static void ui_bind_objects(void)
                 lv_obj_t *ch_h  = child_of_class(cont, &lv_chart_class, 0); /* Humi，下面那张 */
                 lv_obj_t *ch_t  = child_of_class(cont, &lv_chart_class, 1); /* Temp，上面那张 */
 
+                /* 温度暖色、湿度蓝色；初始量程只是占位，
+                 * 第一次载入历史后 ui_trend_autoscale() 会贴合真实跨度。 */
+                ui_trend_bind(&s_temp_trend, ch_t, s_temp_points, s_temp_times, 0u,
+                              UI_TREND_TEMP_HARD_MIN, UI_TREND_TEMP_HARD_MAX,
+                              UI_TREND_TEMP_MIN_SPAN, UI_TREND_TEMP_STEP,
+                              0, 500, lv_color_hex(0xff8a3d));
+                ui_trend_bind(&s_humi_trend, ch_h, s_humi_points, s_humi_times, 1u,
+                              UI_TREND_HUMI_HARD_MIN, UI_TREND_HUMI_HARD_MAX,
+                              UI_TREND_HUMI_MIN_SPAN, UI_TREND_HUMI_STEP,
+                              0, 1000, lv_color_hex(0x4fc3f7));
+
                 if (ttl_t)          lv_obj_align(ttl_t,        LV_ALIGN_TOP_MID, -75, 8);
                 if (ui_temp_label)  lv_obj_align(ui_temp_label, LV_ALIGN_TOP_MID, -75, 44);
                 if (ttl_h)          lv_obj_align(ttl_h,        LV_ALIGN_TOP_MID,  75, 8);
@@ -327,8 +797,9 @@ lv_obj_t *APP_UI_LedSwitch(void) { return ui_led_switch; }
 lv_obj_t *APP_UI_SendArea(void)  { return ui_send_area;  }
 lv_obj_t *APP_UI_RecvArea(void)  { return ui_recv_area;  }
 
-/* 温湿度刷新（33ms ≈ 30fps）。数值来自 RS485 采集任务，2 秒一次，
- * 这里只做"取最新值贴到 label"。进度条复用成距下次采集的倒计时。 */
+/* 温湿度刷新（33ms ≈ 30fps）。label 仍显示 2 秒一次的实时值；
+ * 折线图只在历史环版本变化时重画（1 分钟一个新点，来自 SD 分钟均值）。
+ * 进度条复用成距下次采集的倒计时。 */
 static void ui_data_timer_cb(lv_timer_t *timer)
 {
     (void)timer; // 忽略参数
@@ -337,6 +808,8 @@ static void ui_data_timer_cb(lv_timer_t *timer)
     TH_GetValue(&v);
 
     uint32_t now = lv_tick_get_cb();
+
+    ui_trend_sync_history(); /* 有新的分钟记录才重画，平时直接返回 */
 
     // 判断采集序号是否改变，改变了说明采集完成
     if (v.count != s_last_cycle)
@@ -370,6 +843,10 @@ static void ui_data_timer_cb(lv_timer_t *timer)
         pct = 100u;
 
     lv_bar_set_value(TH_bar, (int32_t)pct, LV_ANIM_OFF);
+
+    /* 点击浮窗 4 秒到期后收起，复用这个 33ms 定时器 */
+    ui_trend_tip_tick(&s_temp_trend, now);
+    ui_trend_tip_tick(&s_humi_trend, now);
 }
 
 /* ESP12S 接收显示（100ms）。只搬运不解析 —— 解析在 ESP12S_Task 里，那边才是唯一读者。 */

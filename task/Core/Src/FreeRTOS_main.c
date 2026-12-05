@@ -184,7 +184,11 @@ void task1(void *pvParameters)
         /* 校验表头：格式对就继续追加；不对（旧版 CSV / 没表头）就归档旧文件重建 */
         if (SD_Init() == HAL_OK)
         {
-            printf("[SD] record.txt ready\r\n");
+            /* 把最近 30 条分钟记录读进内存环：重新烧录后不用等，
+             * 折线图一启动就能显示最近半小时的历史。 */
+            uint32_t n = SD_HistoryLoad(SD_HISTORY_CAP);
+
+            printf("[SD] record.txt ready, history=%u\r\n", (unsigned)n);
         }
         else
         {
