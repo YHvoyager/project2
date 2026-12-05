@@ -79,4 +79,21 @@ uint32_t SD_HistoryVersion(void);
 /* 取最新 max_points 条（从旧到新）。返回条数，可跨任务调用。 */
 uint32_t SD_HistorySnapshot(SD_HistoryItem_t *out, uint32_t max_points);
 
+/* ---------------- SD 访问互斥 ----------------
+ * ★ ffconf.h 里 _FS_REENTRANT = 0，FatFs 不是线程安全的：
+ *   两个任务同时 f_open/f_write 会把 FAT 表和目录项写坏，
+ *   事后表现为"文件名变成乱码"或"卡插电脑要扫描修复"。
+ *
+ * 现在碰文件系统的有三个任务：
+ *   · task1     —— f_mount + SD_Init + SD_HistoryLoad（一次性）
+ *   · TH 任务   —— 每分钟一条 record.txt
+ *   · ESP 任务  —— 记住 WiFi 时写 wifi.txt
+ * 所以所有访问都要先 SD_Take()、用完 SD_Give()。
+ * 拿不到锁（超时）就当这次操作失败，别硬闯。
+ *
+ * 锁在 SD_Init() 里创建；在那之前返回"直接放行"，
+ * 因为 task1 挂载前本来就不该有别的任务碰文件。 */
+uint8_t SD_Take(uint32_t timeout_ms);
+void SD_Give(void);
+
 #endif

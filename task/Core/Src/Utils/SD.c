@@ -2,6 +2,7 @@
 #include "rtc.h"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "semphr.h"
 #include <stdio.h>
 #include <string.h> /* memcmp / strlen / memchr */
 
@@ -14,6 +15,34 @@ static const char k_sd_header[] = SD_RECORD_COLS "\r\n";
 #define SD_HEADER_LEN ((UINT)(sizeof(k_sd_header) - 1u))
 
 static FIL file;
+
+/* ---------------- SD 访问互斥 ----------------
+ * ffconf.h 的 _FS_REENTRANT = 0，FatFs 不是线程安全的。
+ * 三个任务会碰它：task1（挂载/初始化）、TH 任务（每分钟写 record.txt）、
+ * ESP 任务（记住 WiFi 时写 wifi.txt）。不互斥就会把 FAT 写坏。
+ *
+ * ★ 用【静态】信号量：configTOTAL_HEAP_SIZE 只有 2KB，
+ *   动态创建的 mutex 要从里面抠 80 字节，不划算。
+ */
+static StaticSemaphore_t s_sd_mtx_buf;
+static SemaphoreHandle_t s_sd_mtx;
+
+uint8_t SD_Take(uint32_t timeout_ms)
+{
+    if (s_sd_mtx == NULL)
+    {
+        return 1u; /* 还没创建（task1 挂载之前），放行 */
+    }
+    return (xSemaphoreTake(s_sd_mtx, pdMS_TO_TICKS(timeout_ms)) == pdTRUE) ? 1u : 0u;
+}
+
+void SD_Give(void)
+{
+    if (s_sd_mtx != NULL)
+    {
+        (void)xSemaphoreGive(s_sd_mtx);
+    }
+}
 
 uint8_t BSP_SD_ReadBlocks(uint32_t *pData, uint32_t ReadAddr,
                           uint32_t NumOfBlocks, uint32_t Timeout)
@@ -75,7 +104,7 @@ uint8_t BSP_SD_WriteBlocks(uint32_t *pData, uint32_t WriteAddr,
   *         那时卡还没挂载，f_stat 返回 FR_NOT_READY，表头一次都没写成过 ——
   *         这正是"文件里第一行是旧格式数据、没有列名"的原因。
   */
-HAL_StatusTypeDef SD_Init(void)
+static HAL_StatusTypeDef sd_init_raw(void)
 {
     FILINFO fno;
     UINT    br = 0, bw = 0;
@@ -127,6 +156,29 @@ HAL_StatusTypeDef SD_Init(void)
     return (f_close(&file) == FR_OK) ? HAL_OK : HAL_ERROR;
 }
 
+/* 对外入口：建锁（只建一次）+ 加锁执行。
+ * 锁必须在这里创建 —— SD_Init 是第一个确定在调度器跑起来之后才碰文件系统的地方，
+ * task1 也是它的唯一调用者，建锁不会有竞争。 */
+HAL_StatusTypeDef SD_Init(void)
+{
+    HAL_StatusTypeDef r;
+
+    if (s_sd_mtx == NULL)
+    {
+        s_sd_mtx = xSemaphoreCreateMutexStatic(&s_sd_mtx_buf);
+    }
+
+    if (!SD_Take(3000u))
+    {
+        printf("[SD] init lock timeout\r\n");
+        return HAL_ERROR;
+    }
+
+    r = sd_init_raw();
+    SD_Give();
+    return r;
+}
+
 /**
   * @brief  往 record.txt 追加一条：date,time,temp,humi
   * @param  Temp_x10 / Humi_x10  ×10 定点整数（-101 表示 -10.1℃，501 表示 50.1%）
@@ -141,8 +193,8 @@ HAL_StatusTypeDef SD_Init(void)
   *   整套流程看起来"记录成功"。整数拆位拼接既绕开这个坑，
   *   也顺手省掉浮点格式化要的那 200~300 字节栈（本任务栈只有 384 字）。
   */
-uint8_t SD_Record(const char *date_str, const char *time_str,
-                  int16_t Temp_x10, int16_t Humi_x10)
+static uint8_t sd_record_raw(const char *date_str, const char *time_str,
+                             int16_t Temp_x10, int16_t Humi_x10)
 {
     UINT bw;
     FRESULT res;
@@ -198,6 +250,24 @@ uint8_t SD_Record(const char *date_str, const char *time_str,
     return (f_close(&file) == FR_OK) ? MSD_OK : MSD_ERROR;
 }
 
+/* 对外入口：整段 open→write→close 期间持有 SD 锁。
+ * 不锁的话，ESP 任务正好在写 wifi.txt，两边的 f_open 会共用
+ * 同一个 static FIL 句柄和 FatFs 的全局窗口缓冲，FAT 表直接写花。 */
+uint8_t SD_Record(const char *date_str, const char *time_str,
+                  int16_t Temp_x10, int16_t Humi_x10)
+{
+    uint8_t r;
+
+    if (!SD_Take(2000u))
+    {
+        printf("[SD] record lock timeout\r\n");
+        return MSD_ERROR;
+    }
+
+    r = sd_record_raw(date_str, time_str, Temp_x10, Humi_x10);
+    SD_Give();
+    return r;
+}
 
 uint8_t DataRecord(TH_Value_t *value)
 {
@@ -452,7 +522,27 @@ static uint8_t sd_parse_record_line(const char *line, const char *end,
 static char s_hist_tail[1024];
 static SD_HistoryItem_t s_hist_load[SD_HISTORY_CAP];
 
+static uint32_t sd_hist_load_raw(uint32_t max_points);
+
+/* 对外入口：读历史也要持锁。
+ * 它虽然用的是自己的 FIL 变量（不是全局那个 static file），
+ * 但 FatFs 的「窗口缓冲」和 FAT 表缓存是整个盘共享的，仍然会踩。 */
 uint32_t SD_HistoryLoad(uint32_t max_points)
+{
+    uint32_t r;
+
+    if (!SD_Take(3000u))
+    {
+        printf("[SD] history lock timeout\r\n");
+        return 0u;
+    }
+
+    r = sd_hist_load_raw(max_points);
+    SD_Give();
+    return r;
+}
+
+static uint32_t sd_hist_load_raw(uint32_t max_points)
 {
     FIL f;
     FRESULT fr;

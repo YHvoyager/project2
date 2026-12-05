@@ -68,3 +68,6 @@ docs/_bak_*/
 # ===== 本地凭证（真实值不进版本库，模板 wifi_config.h.example 要保留） =====
 task/Core/Inc/Communication/wifi_config.h
 
+
+# 字体生成的中间目录（gen_font_zh.py 会自己重建）
+task/tools/_fontgen/

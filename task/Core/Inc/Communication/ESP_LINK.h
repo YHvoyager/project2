@@ -9,7 +9,11 @@
 
 uint8_t   ESP_EnterPassthru(void);   /* 进透传，1 = 成功（此后 AT 失效） */
 uint8_t   ESP_ExitPassthru(void);    /* 退透传，1 = 成功 */
-esp_ret_t ESP_ConnectWifi(void);     /* CWMODE=1 + CWJAP */
+esp_ret_t ESP_ConnectWifi(void);     /* CWMODE=1 + CWJAP（用记忆/默认值） */
+
+/* 接入指定热点。空密码传 "" 表示开放网络。
+ * 失败会把 g_net.wifi_ok 清掉 —— 否则主循环以为还连着，永远不重试。 */
+esp_ret_t ESP_ConnectWifiEx(const char *ssid, const char *pwd);
 
 esp_ret_t esp_open_tcp(void);        /* OTA 链路：CIPMODE=1 + CIPSTART */
 esp_ret_t esp_open_cmd_link(void);   /* 命令链路：CIPMODE=0 + CIPSTART */

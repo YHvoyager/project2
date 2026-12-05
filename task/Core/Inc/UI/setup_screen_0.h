@@ -35,6 +35,13 @@ typedef struct {
     lv_obj_t *label_65;
     lv_obj_t *text_area_63;
     lv_obj_t *keyboard_62;
+    lv_obj_t *tab_82;
+    lv_obj_t *list_94;
+    lv_obj_t *button_95;
+    lv_obj_t *label_96;
+    lv_obj_t *label_97;
+    lv_obj_t *text_area_98;
+    lv_obj_t *keyboard_99;
 } screen_0_struct;
 
 #ifdef __cplusplus

@@ -10,6 +10,7 @@
 #include "APP/APP_LVGL.h"
 #include "Communication/ESP12S.h"
 #include <string.h>
+#include <stdint.h> /* uintptr_t：事件 user_data 里存的是扫描表下标 */
 
 /* 板载 LED D3 = PA7（PA6 已作 TFT_MISO）。极性反了就把两个宏对调。 */
 #define LED_ON_LEVEL  GPIO_PIN_SET
@@ -157,3 +158,138 @@ void Send(lv_event_t *event)
     send_area_text(1);
 }
 /* anyui:preserve end Send */
+
+/* anyui:preserve begin ta_focus_kb */
+/* 密码框状态：谁被选中、是开放网络还是加密的。
+ * 用"记住 SSID"而不是记住列表下标 —— 列表会重排（扫描结果变了），
+ * 下标一错就连到别人家的热点上去了。 */
+static char s_sel_ssid[ESP_SSID_MAX];
+static uint8_t s_sel_open; /* 1 = 开放热点，不用输密码 */
+
+static void set_status_text(const char *txt, uint8_t as_fmt_ssid)
+{
+    lv_obj_t *lbl = APP_UI_StatusLabel();
+
+    if (lbl == NULL)
+    {
+        return;
+    }
+
+    if (as_fmt_ssid)
+    {
+        lv_label_set_text_fmt(lbl, "%s%s", txt, s_sel_ssid);
+    }
+    else
+    {
+        lv_label_set_text(lbl, txt);
+    }
+}
+
+/* 点密码框 → 弹键盘；失焦 / ✓ / × → 收起。
+ *
+ * ★ 为什么必须自己写：LVGL 9.2 把 v8 的 ta_event_cb 从 lv_keyboard 里删掉了。
+ *   v8 的 lv_keyboard_set_textarea() 内部会给 textarea 注册一个回调，
+ *   靠 FOCUSED/DEFOCUSED 自动显隐键盘；9.2 的这个函数只剩一行
+ *   keyboard->ta = ta —— 只记住"按键往哪个框里写"，完全不管显隐。
+ *
+ * 这四个事件都落在 textarea 上（不是键盘上）：
+ *   FOCUSED   点中输入框
+ *   DEFOCUSED 点了别处
+ *   READY     键盘右下角 ✓   （lv_keyboard.c 内部 send_event(ta, READY)）
+ *   CANCEL    键盘左上角 ×   （同上）
+ *
+ * ⚠ 注册时必须一条一条来：lv_event.c:75 是 `filter == e->code`（相等比较），
+ *   写成 A|B|C|D 的组合值永远匹配不上，回调一次都不会被调用。
+ */
+void ta_focus_kb(lv_event_t *event)
+{
+    lv_event_code_t code = lv_event_get_code(event);
+    lv_obj_t *ta        = lv_event_get_target(event);
+    lv_obj_t *kb        = APP_UI_PwdKeyboard();
+
+    if (kb == NULL)
+    {
+        return;
+    }
+
+    if (code == LV_EVENT_FOCUSED)
+    {
+        lv_keyboard_set_textarea(kb, ta);           /* 切换写入目标 */
+        lv_obj_remove_flag(kb, LV_OBJ_FLAG_HIDDEN); /* 弹出来 */
+        return;
+    }
+
+    lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
+
+    if (code == LV_EVENT_READY)
+    {
+        /* 按了 ✓：拿输入框里的密码去连刚才选中的热点。
+         * 这里只是投递请求，真正 CWJAP 要 20 秒，在 ESP 任务里做。 */
+        const char *pwd = lv_textarea_get_text(ta);
+
+        if (s_sel_ssid[0] != '\0')
+        {
+            ESP_RequestConnect(s_sel_ssid, pwd);
+            set_status_text("\350\277\236\346\216\245\344\270\255...", 0);
+        }
+
+        lv_obj_remove_state(ta, LV_STATE_FOCUSED);
+    }
+}
+/* anyui:preserve end ta_focus_kb */
+
+/* anyui:preserve begin ap_clicked */
+/* 列表里点某一行。user_data 是扫描表里的下标（由 APP_LVGL.c 绑定时塞进去）。
+ *   开放热点 → 直接投递连接
+ *   加密热点 → 弹出密码框和键盘，等用户按 ✓（走 ta_focus_kb 的 READY） */
+void ap_clicked(lv_event_t *event)
+{
+    const esp_scan_result_t *r = ESP_GetScanResult();
+    lv_obj_t *ta = APP_UI_PwdArea();
+    lv_obj_t *kb = APP_UI_PwdKeyboard();
+    uint32_t idx = (uint32_t)(uintptr_t)lv_event_get_user_data(event);
+
+    if ((r == NULL) || (idx >= r->count))
+    {
+        return;
+    }
+
+    /* 记住选中的是哪个，后面按 ✓ 时不再从界面上反推 */
+    strncpy(s_sel_ssid, r->ap[idx].ssid, ESP_SSID_MAX - 1u);
+    s_sel_ssid[ESP_SSID_MAX - 1u] = '\0';
+    s_sel_open = (r->ap[idx].ecn == 0u) ? 1u : 0u;
+
+    if (s_sel_open)
+    {
+        /* 开放热点：不用问密码，直接连 */
+        ESP_RequestConnect(s_sel_ssid, "");
+        set_status_text("\350\277\236\346\216\245\344\270\255...", 0);
+        return;
+    }
+
+    if ((ta == NULL) || (kb == NULL))
+    {
+        return;
+    }
+
+    /* 加密：清空上次输的密码，弹出键盘 */
+    lv_textarea_set_text(ta, "");
+    lv_keyboard_set_textarea(kb, ta);
+    lv_obj_add_state(ta, LV_STATE_FOCUSED);      /* 显示光标 */
+    lv_obj_remove_flag(kb, LV_OBJ_FLAG_HIDDEN);  /* 显示键盘 */
+
+    set_status_text("\350\276\223\345\205\245\345\257\206\347\240\201: ", 1); /* 输入密码: */
+}
+/* anyui:preserve end ap_clicked */
+
+/* anyui:preserve begin scan_clicked */
+/* 「扫描」按钮。只投递请求，立刻返回 —— 真扫描 2~10 秒，
+ * 在 ESP 任务里做，这里只管把状态文字改成"扫描中..."。 */
+void scan_clicked(lv_event_t *event)
+{
+    (void)event;
+
+    ESP_RequestScan();
+    set_status_text("\346\211\253\346\217\217\344\270\255...", 0); /* 扫描中... */
+}
+/* anyui:preserve end scan_clicked */

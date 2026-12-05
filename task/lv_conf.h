@@ -62,8 +62,19 @@
      *   0x1000F000 ~ 0x1000FFFF   4,096B  余量
      * 为什么能搬：对象池只有 CPU 读写；DMA 碰的是 s_tx_buf（SPI 发送源），
      * 它在普通 SRAM 里，不受影响。
-     * ⚠ 这里改值之后必须 Rebuild（全量），增量编译不会重编 lv_mem 相关代码。 */
-    #define LV_MEM_SIZE (28 * 1024U)          /*[bytes]*/
+     * ⚠ 这里改值之后必须 Rebuild（全量），增量编译不会重编 lv_mem 相关代码。
+     *
+     * ★★ 这块池子的地址是 LV_MEM_ADR（见下面几行），指向 CCM 的 0x10008000。
+     *    CCM 总共 64KB，到 0x10010000 就结束了 —— 也就是说从 0x10008000 起
+     *    最多只能用 32,768 字节（=32KB），这是硬上限。
+     *    写成 40KB 编译器不报错（地址是运行时传进去的），但 tlsf 会去初始化
+     *    CCM 之外的内存 → HardFault。
+     *
+     * 2026-12-05：28KB → 32KB。原因是实测 `free=8120 biggest=6884`，
+     * 而 LVGL 9 的绘制图层一次要 8232 字节（294x7 RGB8888），
+     * 差 112 字节分配不出来 → 每帧重试失败 → 整屏不刷新。
+     * 32KB 正好吃到 0x10010000，不再往下加了。 */
+    #define LV_MEM_SIZE (32 * 1024U)          /*[bytes]*/
 
     /*Size of the memory expand for `lv_malloc()` in bytes*/
     #define LV_MEM_POOL_EXPAND_SIZE 0
@@ -344,8 +355,22 @@
 #define LV_USE_ASSERT_OBJ           0   /*Check the object's type and existence (e.g. not deleted). (Slow)*/
 
 /*Add a custom handler when assert happens e.g. to restart the MCU*/
-#define LV_ASSERT_HANDLER_INCLUDE <stdint.h>
-#define LV_ASSERT_HANDLER while(1);   /*Halt by default*/
+#define LV_ASSERT_HANDLER_INCLUDE <stdio.h>
+
+/* ★ 默认是 `while(1);` —— 断言一响就把 LVGL 任务永久停住，
+ *   屏幕上表现为"刷新一下就定住"，而且【串口一个字都不打】，
+ *   完全看不出是哪一条断言炸的。这里改成先打印再停。
+ *
+ * ⚠ 末尾那个分号不能省！LVGL 内部是这么用的：
+ *       if(!(expr)) { LV_LOG_ERROR(...); LV_ASSERT_HANDLER }
+ *   宏后面不带分号，靠宏自己带。少一个分号 → 每个断言点都报
+ *   "#65: expected a ;"，一改就是四百多个编译错误。
+ */
+#define LV_ASSERT_HANDLER                                                     \
+    do {                                                                      \
+        printf("\n[LVGL FATAL] assert at %s:%d\r\n", __FILE__, __LINE__);     \
+        while (1) { }                                                         \
+    } while (0);
 
 /*-------------
  * Debug

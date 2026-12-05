@@ -29,6 +29,90 @@
 #define ESP_SRV_PORT 9000
 #define ESP_HEARTBEAT_TIMEOUT_MS 6000u
 
+/* ---------- 记住的热点（来自 SD 卡，开机自连带） ----------
+ * 空 = 没用过，退回 wifi_config.h 里的编译期默认值。
+ * 由 task1 在 f_mount 成功之后调 ESP_SetSavedWifi() 填进来。 */
+static char s_saved_ssid[ESP_SSID_MAX];
+static char s_saved_pwd[ESP_PWD_MAX];
+static volatile uint8_t s_saved_valid;
+
+void ESP_SetSavedWifi(const char *ssid, const char *pwd)
+{
+    if (ssid == NULL || ssid[0] == '\0')
+    {
+        s_saved_valid = 0u;
+        s_saved_ssid[0] = '\0';
+        s_saved_pwd[0] = '\0';
+        return;
+    }
+
+    /* 用 strncpy + 手工补 NUL：SSID 长度正好 32 时 strncpy 不补 '\0'，
+     * 这是字符串处理里最经典的越界源头。 */
+    strncpy(s_saved_ssid, ssid, ESP_SSID_MAX - 1u);
+    s_saved_ssid[ESP_SSID_MAX - 1u] = '\0';
+
+    if (pwd != NULL)
+    {
+        strncpy(s_saved_pwd, pwd, ESP_PWD_MAX - 1u);
+        s_saved_pwd[ESP_PWD_MAX - 1u] = '\0';
+    }
+    else
+    {
+        s_saved_pwd[0] = '\0';
+    }
+
+    s_saved_valid = 1u;
+}
+
+/* 指定 SSID/密码接入。开放网络传空串。
+ * cmd 缓冲算一下：AT+CWJAP="" + 32 + ","" + 64 + "" = 111，给 160 有余量。 */
+esp_ret_t ESP_ConnectWifiEx(const char *ssid, const char *pwd)
+{
+    char cmd[160];
+
+    if (ssid == NULL || ssid[0] == '\0')
+    {
+        return ESP_FAIL;
+    }
+    if (pwd == NULL)
+    {
+        pwd = "";
+    }
+
+    /* WiFi 密码里带引号或反斜杠会破坏 AT 命令行，直接拒绝而不是发出乱码指令 */
+    if (strpbrk(ssid, "\"\\") != NULL || strpbrk(pwd, "\"\\") != NULL)
+    {
+        printf("[ESP] ssid/pwd has quote, refused\r\n");
+        return ESP_FAIL;
+    }
+
+    ESP_Flush();
+    g_net.wifi_trying = 1u;
+
+    if (ESP_Cmd("AT+CWMODE=1", 3000) != ESP_OK)
+    {
+        printf("[ESP] CWMODE=1 failed\r\n");
+        g_net.wifi_trying = 0u;
+        return ESP_FAIL;
+    }
+
+    snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", ssid, pwd);
+    printf("[ESP] CWJAP %s ...\r\n", ssid);
+    if (ESP_Cmd(cmd, 20000) != ESP_OK)
+    {
+        printf("[ESP] CWJAP failed\r\n");
+        g_net.wifi_ok = 0u;
+        g_net.wifi_trying = 0u;
+        return ESP_FAIL;
+    }
+
+    ESP_Cmd("AT+CIPSTA?", 2000);
+
+    g_net.wifi_ok = 1u;
+    g_net.wifi_trying = 0u;
+    return ESP_OK;
+}
+
 static uint16_t s_pt_try;   /* 进透传的尝试次数，调不通时看它涨了几次 */
 uint8_t ESP_EnterPassthru(void)
 {
@@ -275,39 +359,18 @@ void esp_handle_passthru_timeout(void)
 // @note  CWMODE 必须先于 CWJAP：ESP 出厂默认 AP 模式，AP 下 CWJAP 直接回 ERROR，
 //        而且只回 "ERROR"，看不出是模式问题。
 //
+/* 上电/掉线后的默认接入：优先用 SD 卡里记住的热点（开机自连），
+ * 没有记忆就退回 wifi_config.h 里的编译期默认值。 */
 esp_ret_t ESP_ConnectWifi(void)
 {
-    char cmd[128]; // 指令缓冲区
-
-    ESP_Flush();        // 清理环冲
-    g_net.wifi_trying = 1u; // 告诉状态栏"正在连"，图标显示橙色
-
-    // 2.切换STA
-    if (ESP_Cmd("AT+CWMODE=1", 3000) != ESP_OK)
+    if (s_saved_valid)
     {
-        printf("[ESP] CWMODE=1 failed\r\n");
-        g_net.wifi_trying = 0u;
-        return ESP_FAIL;
+        printf("[ESP] connect saved: %s\r\n", s_saved_ssid);
+        return ESP_ConnectWifiEx(s_saved_ssid, s_saved_pwd);
     }
 
-    // 3.接入热点
-    snprintf(cmd, sizeof(cmd), "AT+CWJAP=\"%s\",\"%s\"", ESP_WIFI_SSID, ESP_WIFI_PASS);
-    if (ESP_Cmd(cmd, 20000) != ESP_OK)
-    {
-        printf("[ESP] CWJAP failed\r\n");
-        g_net.wifi_trying = 0u;
-        return ESP_FAIL;
-    }
-
-    /* ④ 查 IP，只打印不判断 */
-    ESP_Cmd("AT+CIPSTA?", 2000);
-
-    /* 走到这里说明 CWJAP 回了 OK。正常情况下 "WIFI GOT IP" 那行 URC
-     * 已经在 ESP_ReadLine 里把 g_net.wifi_ok 置 1 了，这里再置一次是兜底
-     * （有些固件版本不发 GOT IP，只回 OK）。 */
-    g_net.wifi_ok = 1u;
-    g_net.wifi_trying = 0u;
-    return ESP_OK;
+    printf("[ESP] connect default: %s\r\n", ESP_WIFI_SSID);
+    return ESP_ConnectWifiEx(ESP_WIFI_SSID, ESP_WIFI_PASS);
 }
 
 

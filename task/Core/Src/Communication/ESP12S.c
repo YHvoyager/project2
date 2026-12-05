@@ -12,6 +12,7 @@
 #include "Communication/ESP_LINK.h"
 #include "Communication/ESP_SNTP.h"
 #include "Communication/ESP_NET_STATE.h"
+#include "Communication/WifiStore.h"
 #include "ESP_OTA/ESP_OTA.h"
 #include "FreeRTOS.h"
 #include "task.h"
@@ -26,6 +27,17 @@
  * 同一时间只留一条 —— 手动点击发不了那么快，够用且不用建队列。 */
 static char     s_cmd_buf[128];
 static volatile uint8_t s_cmd_pending;
+
+/* ================= WiFi 扫描 / 切换热点 =================
+ * 单写者（ESP 任务）多读者（UI），所以共享数据只用临界区保"拷贝"这一段。
+ * 8 条 × (33 + 1 + 1) = 280 字节，RW_IRAM1 还有 21KB 余量，放得下。 */
+static esp_scan_result_t s_scan;          /* 扫描结果 + 版本号 */
+static volatile uint8_t  s_scan_req;      /* UI 投递的"去扫描"请求 */
+
+static char     s_conn_ssid[ESP_SSID_MAX]; /* 请求连接的目标 */
+static char     s_conn_pwd[ESP_PWD_MAX];
+static volatile uint8_t s_conn_req;        /* UI 投递的"去连接"请求 */
+static volatile uint8_t s_conn_state;      /* esp_conn_state_t */
 
 /* ---- 任务本体：静态创建，所以栈和 TCB 都是数组 ---- */
 TaskHandle_t ESP12S_Task_handle;
@@ -122,6 +134,284 @@ static void esp_drain(uint16_t max_lines)
     ESP_AtUnlock(); /* 放锁：一定要在所有出口都执行到（这里只有一个出口） */
 }
 
+
+static void ESP12S_Task(void *pv);
+
+/* ================= 扫描 / 切换热点的投递接口 =================
+ * 这几个函数只碰内存，立刻返回。真正的 AT 事务在下面
+ * esp_scan_ap() / esp_do_connect_req() 里，由 ESP 任务按顺序执行。
+ * 所以 LVGL 任务调它们不会卡界面。 */
+
+void ESP_RequestScan(void)
+{
+    s_scan_req = 1u;
+}
+
+void ESP_RequestConnect(const char *ssid, const char *pwd)
+{
+    if ((ssid == NULL) || (ssid[0] == '\0'))
+    {
+        return;
+    }
+
+    /* 临界区只护"拷参数 + 置标志"（约 100 字节，几十微秒）。
+     * 千万别把 ESP_Cmd 那类几百毫秒的东西放进来。 */
+    taskENTER_CRITICAL();
+
+    strncpy(s_conn_ssid, ssid, ESP_SSID_MAX - 1u);
+    s_conn_ssid[ESP_SSID_MAX - 1u] = '\0';
+
+    if (pwd != NULL)
+    {
+        strncpy(s_conn_pwd, pwd, ESP_PWD_MAX - 1u);
+        s_conn_pwd[ESP_PWD_MAX - 1u] = '\0';
+    }
+    else
+    {
+        s_conn_pwd[0] = '\0';
+    }
+
+    s_conn_state = (uint8_t)ESP_CONN_BUSY;
+    s_conn_req   = 1u;
+
+    taskEXIT_CRITICAL();
+}
+
+const esp_scan_result_t *ESP_GetScanResult(void)
+{
+    return &s_scan;
+}
+
+uint8_t ESP_GetConnState(void)
+{
+    return s_conn_state;
+}
+
+const char *ESP_GetConnSsid(void)
+{
+    return s_conn_ssid;
+}
+
+/* 解析一行 "+CWLAP:(ecn,"ssid",rssi,"mac",ch,...)"
+ *
+ * ★ SSID 用"找引号"而不是按逗号切：热点名里带逗号完全合法
+ *   （"我的家,5G"），按 split(',') 解析会把名字切碎，
+ *   而且切碎后还能"正常"显示，肉眼很难发现是解析错了。
+ * 返回 1 = 解析出一个可用的 SSID。 */
+static uint8_t esp_parse_cwlap(const char *line, esp_ap_info_t *out)
+{
+    const char *p;
+    int v;
+    uint8_t i;
+
+    if ((line == NULL) || (out == NULL))
+    {
+        return 0u;
+    }
+    if (strncmp(line, "+CWLAP:(", 8) != 0)
+    {
+        return 0u;
+    }
+
+    p = line + 8;
+
+    /* ① 加密方式：0=开放 1=WEP 2=WPA 3=WPA2 4=WPA/WPA2 */
+    v = 0;
+    while ((*p >= '0') && (*p <= '9'))
+    {
+        v = v * 10 + (*p - '0');
+        p++;
+    }
+    if (*p != ',')
+    {
+        return 0u;
+    }
+    p++;
+    out->ecn = (uint8_t)v;
+
+    /* ② SSID：第一个引号到下一个引号 */
+    if (*p != '"')
+    {
+        return 0u;
+    }
+    p++;
+    i = 0u;
+    while ((*p != '\0') && (*p != '"'))
+    {
+        if (i < (ESP_SSID_MAX - 1u))
+        {
+            out->ssid[i++] = *p;
+        }
+        p++;
+    }
+    out->ssid[i] = '\0';
+
+    if (*p != '"')
+    {
+        return 0u;
+    }
+    p++;
+    if (*p != ',')
+    {
+        return 0u;
+    }
+    p++;
+
+    /* ③ RSSI（负数 dBm，越接近 0 越强） */
+    v = 0;
+    if (*p == '-')
+    {
+        p++;
+        while ((*p >= '0') && (*p <= '9'))
+        {
+            v = v * 10 + (*p - '0');
+            p++;
+        }
+        v = -v;
+    }
+    else
+    {
+        while ((*p >= '0') && (*p <= '9'))
+        {
+            v = v * 10 + (*p - '0');
+            p++;
+        }
+    }
+    out->rssi = (int8_t)v;
+
+    /* 隐藏热点回的是空 SSID，列出来也没法选，直接丢 */
+    return (out->ssid[0] != '\0') ? 1u : 0u;
+}
+
+/* 执行一次 AT+CWLAP。阻塞 2~10 秒，只能在 ESP 任务里调。 */
+static void esp_scan_ap(void)
+{
+    char line[160];
+    uint32_t t0;
+    esp_ap_info_t tmp;
+    uint8_t n = 0u;
+    uint8_t i, j;
+
+    s_scan.scanning = 1u;
+    s_scan.count    = 0u;
+
+    /* ★ CWLAP 在已连接状态下会被拒（回 busy p...），必须先断开。
+     *   代价是扫描期间断网，扫完主循环会用记忆/默认值重连 ——
+     *   所以扫描只能是"用户主动点"，不能做成定时轮询。 */
+    (void)ESP_Cmd("AT+CWQAP", 3000);
+    g_net.wifi_ok = 0u;
+
+    printf("[ESP] CWLAP start\r\n");
+
+    ESP_AtLock(); /* 独占串口：扫描期间不许 esp_drain 把数据读走 */
+    ESP_Flush();
+    ESP_SendLine("AT+CWLAP");
+
+    t0 = HAL_GetTick();
+    while ((uint32_t)(HAL_GetTick() - t0) < 10000u)
+    {
+        if (!ESP_ReadLine(line, sizeof(line) - 1u, 800u))
+        {
+            continue; /* 800ms 内没凑齐一行，接着等 */
+        }
+
+        if (strstr(line, "OK") != NULL)
+        {
+            break;
+        }
+        if (strstr(line, "ERROR") != NULL)
+        {
+            printf("[ESP] CWLAP ERROR\r\n");
+            break;
+        }
+
+        if (!esp_parse_cwlap(line, &tmp))
+        {
+            continue;
+        }
+
+        /* 同名去重：一台路由器有几个 BSSID 就报几条，
+         * 不去重列表里全是同一个名字。保留信号最强的那条。 */
+        for (i = 0u; i < n; i++)
+        {
+            if (strcmp(s_scan.ap[i].ssid, tmp.ssid) == 0)
+            {
+                break;
+            }
+        }
+
+        if (i < n)
+        {
+            if (tmp.rssi > s_scan.ap[i].rssi)
+            {
+                s_scan.ap[i] = tmp;
+            }
+        }
+        else if (n < ESP_AP_MAX)
+        {
+            s_scan.ap[n++] = tmp;
+        }
+    }
+
+    ESP_AtUnlock();
+
+    /* 按信号从强到弱排序。rssi 是负数（-45 比 -72 强），所以"大"的更强。 */
+    for (i = 0u; (i + 1u) < n; i++)
+    {
+        for (j = 0u; (j + 1u) < (uint8_t)(n - i); j++)
+        {
+            if (s_scan.ap[j].rssi < s_scan.ap[j + 1u].rssi)
+            {
+                esp_ap_info_t t = s_scan.ap[j];
+
+                s_scan.ap[j]      = s_scan.ap[j + 1u];
+                s_scan.ap[j + 1u] = t;
+            }
+        }
+    }
+
+    s_scan.count   = n;
+    s_scan.version++; /* UI 靠这个值判断要不要重建列表 */
+    s_scan.scanning = 0u;
+
+    printf("[ESP] CWLAP done, %u AP\r\n", (unsigned)n);
+}
+
+/* 执行一次 UI 请求的连接。成功就把这对 SSID/密码记进 SD 卡。 */
+static void esp_do_connect_req(void)
+{
+    char ssid[ESP_SSID_MAX];
+    char pwd[ESP_PWD_MAX];
+
+    taskENTER_CRITICAL();
+    memcpy(ssid, s_conn_ssid, sizeof(ssid));
+    memcpy(pwd, s_conn_pwd, sizeof(pwd));
+    s_conn_req = 0u;
+    taskEXIT_CRITICAL();
+
+    s_conn_state = (uint8_t)ESP_CONN_BUSY;
+
+    if (ESP_ConnectWifiEx(ssid, pwd) == ESP_OK)
+    {
+        s_conn_state = (uint8_t)ESP_CONN_OK;
+
+        /* 记住这次成功的网络，下次开机 task1 从卡里读出来直接连。
+         * 存卡失败不影响本次连接，只影响下次的"自连"。 */
+        if (WifiStore_Save(ssid, pwd))
+        {
+            printf("[WIFI] saved \"%s\" to SD\r\n", ssid);
+        }
+        else
+        {
+            printf("[WIFI] save failed, next boot falls back to default\r\n");
+        }
+    }
+    else
+    {
+        s_conn_state = (uint8_t)ESP_CONN_FAIL;
+        printf("[WIFI] connect \"%s\" failed\r\n", ssid);
+    }
+}
 
 static void ESP12S_Task(void *pv)
 {
@@ -322,6 +612,23 @@ static void ESP12S_Task(void *pv)
             esp_pump_stream();
             esp_handle_passthru_timeout();
             vTaskDelay(pdMS_TO_TICKS(10)); /* ★ 透传态快节奏 */
+            continue;
+        }
+
+        /* ★ 功能页请求：扫描 / 切换热点。
+         *   两个都是长事务（扫描 2~10s、连接最长 20s），必须串行在这里做。
+         *   从 LVGL 任务直接调就会冻界面这么久 —— 看起来就是死机。
+         *   放在透传判断之后：透传态（只有 OTA 期间）先挂起，退出后再执行。 */
+        if (s_scan_req)
+        {
+            s_scan_req = 0u;
+            esp_scan_ap();
+            continue;
+        }
+
+        if (s_conn_req)
+        {
+            esp_do_connect_req();
             continue;
         }
 

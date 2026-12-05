@@ -8,6 +8,7 @@
 #include "Communication/ESP12S.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdint.h> /* uintptr_t：把扫描表下标塞进 user_data */
 
 #define LVGL_TASK_STACK 1536 /* 单位 word，= 6KB 栈 */
 #define LVGL_TASK_PRIORITY 3 
@@ -26,6 +27,13 @@ static lv_obj_t *ui_led_switch; /* switch_49 */
 static lv_obj_t *ui_send_area;  /* text_area_63 发送输入 */
 static lv_obj_t *ui_recv_area;  /* text_area_70 接收显示 */
 
+/* 功能页（tab_82）：WiFi 热点选择 */
+static lv_obj_t *ui_scan_btn;   /* button_95 */
+static lv_obj_t *ui_status_lbl; /* label_97 */
+static lv_obj_t *ui_ap_list;    /* list_94 */
+static lv_obj_t *ui_pwd_area;   /* text_area_98 */
+static lv_obj_t *ui_pwd_kb;     /* keyboard_99，默认隐藏 */
+
 /* receive 区最多保留多少字符。
  * lv_conf.h 里 LV_MEM_SIZE 只有 28KB，textarea 的文本是堆里分配的，
  * 不设上限跑一晚上就把 LVGL 的堆吃光了（现象：界面突然局部不刷新）。 */
@@ -36,7 +44,23 @@ static uint32_t s_phase_start; // 本采集周期起点，用于进度条倒计�
 
 static void ui_data_timer_cb(lv_timer_t *timer);
 static void ui_esp_rx_timer_cb(lv_timer_t *timer);
+static void ui_scan_timer_cb(lv_timer_t *timer);
 static void ui_bind_objects(void);
+
+/* LVGL 堆体检。
+ * lv_conf.h 里 LV_USE_ASSERT_MALLOC = 1，堆一耗尽就会走 LV_ASSERT_HANDLER，
+ * 默认行为是 while(1) —— LVGL 任务当场停住，屏幕"刷一下就定住"，
+ * 串口一个字都不打，根本看不出是内存问题。
+ * 所以关键节点都把余量打出来，卡住时对照最后一次打印就够了。 */
+static void ui_mem_report(const char *tag)
+{
+    lv_mem_monitor_t m;
+
+    lv_mem_monitor(&m);
+    printf("[LVGL] mem %-12s free=%5u/%5u biggest=%5u frag=%u%%\r\n",
+           tag, (unsigned)m.free_size, (unsigned)m.total_size,
+           (unsigned)m.free_biggest_size, (unsigned)m.frag_pct);
+}
 
 static uint32_t lv_tick_get_cb(void)
 {
@@ -59,6 +83,9 @@ static void lvgl_task(void *pvParameters)
     /* ★ 必须在 setup_ui() 之后，界面对象这时候才存在 */
     ui_bind_objects();
 
+    /* 建完全部对象后的基线。以后每次重建列表都会再打一条，对照着看有没有往下掉。 */
+    ui_mem_report("after-bind");
+
     /* 顶部状态栏。传 NULL = 自己挂到 lv_layer_top()：
      * 不依赖 AnyUI 导出结构、不占 screen 的子对象序号，
      * 以后你在 AnyUI 里加了容器，把这里换成 StatusBar_Init(那个容器) 即可。 */
@@ -80,6 +107,13 @@ static void lvgl_task(void *pvParameters)
     {
         lv_timer_create(ui_esp_rx_timer_cb, 100, NULL); /* 10Hz 把 ESP 收到的数据贴到屏幕 */
         printf("[UI] esp rx timer started\r\n");
+    }
+
+    if (ui_ap_list)
+    {
+        /* 5Hz 轮询扫描结果版本号。扫描本身在 ESP 任务里做，这里只负责画。 */
+        lv_timer_create(ui_scan_timer_cb, 200, NULL);
+        printf("[UI] scan timer started\r\n");
     }
 
     /* 开关初始化：清成"关"，并把灯同步成灭 */
@@ -644,13 +678,28 @@ static void ui_trend_tip_tick(ui_trend_t *t, uint32_t now)
     }
 }
 
+/* 把控件从当前父对象挪到 tab 页里，并落到指定坐标（相对 tab 内容区）。
+ * 用 align(TOP_LEFT)+set_pos 而不是纯 set_pos：键盘对象创建时带
+ * lv_obj_align(TOP_LEFT)，两种写法混用容易在换父后被重新居中对齐。 */
+static void ui_move_to_tab(lv_obj_t *obj, lv_obj_t *tab, lv_coord_t x, lv_coord_t y)
+{
+    if (obj == NULL || tab == NULL)
+    {
+        return;
+    }
+    lv_obj_set_parent(obj, tab);
+    lv_obj_set_align(obj, LV_ALIGN_TOP_LEFT);
+    lv_obj_set_pos(obj, x, y);
+}
+
 static void ui_bind_objects(void)
 {
-    lv_obj_t *scr     = lv_screen_active();
-    lv_obj_t *tabview = lv_obj_get_child(scr, 0);
-    lv_obj_t *content = NULL;
-    lv_obj_t *tab_th  = NULL;
-    lv_obj_t *tab_esp = NULL;
+    lv_obj_t *scr      = lv_screen_active();
+    lv_obj_t *tabview  = lv_obj_get_child(scr, 0);
+    lv_obj_t *content  = NULL;
+    lv_obj_t *tab_th   = NULL;
+    lv_obj_t *tab_esp  = NULL;
+    lv_obj_t *tab_func = NULL;
 
     if (tabview != NULL && lv_obj_check_type(tabview, &lv_tabview_class))
         content = lv_tabview_get_content(tabview);
@@ -659,8 +708,11 @@ static void ui_bind_objects(void)
     {
         /* TabView 的内容容器负责滑动翻页，此设置保留顶部按钮切换。 */
         lv_obj_remove_flag(content, LV_OBJ_FLAG_SCROLLABLE);
-        tab_th  = lv_obj_get_child(content, 0);
-        tab_esp = lv_obj_get_child(content, 1);
+        /* tab 页的顺序由设计器决定，不会因为往里加控件而变；
+         * 变的只是 tab 内部子对象的序号，所以这里用固定下标是安全的。 */
+        tab_th   = lv_obj_get_child(content, 0); /* tab_59 温湿度监测 */
+        tab_esp  = lv_obj_get_child(content, 1); /* tab_60 ESP12S */
+        tab_func = lv_obj_get_child(content, 2); /* tab_82 功能 */
     }
 
     /* ---------- 文字颜色兜底 ----------
@@ -780,6 +832,130 @@ static void ui_bind_objects(void)
             ui_send_area = NULL;
     }
 
+    /* ---------- 功能页：WiFi 热点选择 ----------
+     * ★ AnyUI 这一版把这 5 个控件建在了屏幕根上（lv_xxx_create(screen_0.screen_0)），
+     *   不是 tab_82 里面。两个后果都很隐蔽：
+     *     ① 切回温湿度/串口页，列表和键盘还浮在屏幕上（tabview 裁剪不到它们）；
+     *     ② 留在屏幕根上按类找会和别的控件撞车，序号一变就绑错对象。
+     *   所以统一挪进 tab_82。
+     *
+     * 坐标要补偿：tab_82 的原点在屏幕 (-12, 52)
+     *   = tabview.pos(-12, 12) + tab bar 高 40。
+     * 生成代码写的是屏幕绝对坐标，进 tab 之后要减掉这个原点：
+     *   list(1,87)→(13,35)   button(234,56)→(246,4)   label(1,65)→(13,13)
+     *   textarea(1,283)→(13,231)   keyboard(-12,320)→(0,268)
+     * 校验：keyboard 268+148 = 416 = tab 内容区高度，正好贴底，说明换算对。
+     * ⚠ 以后在 AnyUI 里改这几个控件的位置，这里的数字要同步改。
+     *   更省事的做法是把它们直接拖进「功能」页再导出，坐标就不用补偿了。 */
+    if (tab_func != NULL)
+    {
+        /* 下面全是绝对坐标，先把 tab 页的内边距钉成 0。
+         * 不设的话任何主题/样式给的 padding 都会让整套坐标整体偏移，
+         * 而 set_pos 的参照是父对象的【内容区】，不是边框。 */
+        lv_obj_set_style_pad_all(tab_func, 0, LV_PART_MAIN);
+
+        ui_move_to_tab(child_of_class(scr, &lv_list_class, 0),     tab_func,  13,  35); /* list_94 */
+        ui_move_to_tab(child_of_class(scr, &lv_button_class, 0),   tab_func, 246,   4); /* button_95 */
+        ui_move_to_tab(child_of_class(scr, &lv_label_class, 0),    tab_func,  13,  13); /* label_97 */
+        ui_move_to_tab(child_of_class(scr, &lv_textarea_class, 0), tab_func,  13, 231); /* text_area_98 */
+        ui_move_to_tab(child_of_class(scr, &lv_keyboard_class, 0), tab_func,   0, 268); /* keyboard_99 */
+
+        /* 挪完再按类找 —— 顺序不能反：上面还是屏幕根的子对象，
+         * 在 tab_func 里按类找会一个都拿不到（全 NULL，还不报错）。 */
+        ui_ap_list    = child_of_class(tab_func, &lv_list_class, 0);
+        ui_scan_btn   = child_of_class(tab_func, &lv_button_class, 0);
+        ui_status_lbl = child_of_class(tab_func, &lv_label_class, 0); /* label_96 在 button 里，不算直接子对象 */
+        ui_pwd_area   = child_of_class(tab_func, &lv_textarea_class, 0);
+        ui_pwd_kb     = child_of_class(tab_func, &lv_keyboard_class, 0);
+
+        /* 这一页底色是 tabview 的深紫 0x4240a9，裸 label 默认黑字 → 看不见。
+         * 这里兜底改白（和上面 tab_esp 白底改黑字是同一类问题）。 */
+        if (ui_status_lbl != NULL)
+        {
+            lv_obj_set_style_text_color(ui_status_lbl, lv_color_white(), LV_PART_MAIN);
+            lv_label_set_text(ui_status_lbl, "\346\234\252\346\211\253\346\217\217"); /* 未扫描 */
+        }
+
+        /* 扫描按钮：AnyUI 里的占位文字是 "Button"，改成中文 */
+        if (ui_scan_btn != NULL)
+        {
+            lv_obj_t *lbl = lv_obj_get_child(ui_scan_btn, 0); /* label_96 */
+
+            if (lbl != NULL && lv_obj_check_type(lbl, &lv_label_class))
+                lv_label_set_text(lbl, "\346\211\253\346\217\217"); /* 扫描 */
+
+            lv_obj_add_event_cb(ui_scan_btn, scan_clicked, LV_EVENT_CLICKED, NULL);
+        }
+
+        /* 密码框：单行 + 密文显示。
+         * 注意 one_line 必须在 set_size 之后语义才稳（生成代码已经 set 过 size）。 */
+        if (ui_pwd_area != NULL)
+        {
+            lv_textarea_set_password_mode(ui_pwd_area, true);
+            lv_textarea_set_one_line(ui_pwd_area, true);
+            lv_textarea_set_max_length(ui_pwd_area, 32);
+            lv_textarea_set_placeholder_text(ui_pwd_area, "WiFi \345\257\206\347\240\201"); /* 密码 */
+
+            /* ★ 生成代码里这行是 lv_obj_remove_flag(CLICK_FOCUSABLE)，
+             *   焦点能力被关掉 → 永远收不到 LV_EVENT_FOCUSED → 点了不弹键盘。
+             *   这一版 text_area_98 恰好没带这行，但 AnyUI 有时会加，
+             *   所以这里显式补一次，幂等。 */
+            lv_obj_add_flag(ui_pwd_area, LV_OBJ_FLAG_CLICK_FOCUSABLE);
+
+            /* ★ 必须一条一条注册，不能写成 A|B|C|D。
+             *   lv_event.c:75 的比较是 `filter == e->code`（相等），不是按位与：
+             *       if(filter == LV_EVENT_ALL || filter == e->code)
+             *   所以位或出来的组合值永远匹配不上任何真实事件，
+             *   回调一次都不会被调用 —— 现象就是"点上去毫无反应，也不报错"。
+             *   不想逐条写就只能用 LV_EVENT_ALL，但那会连 DRAW 一起收进回调。 */
+            lv_obj_add_event_cb(ui_pwd_area, ta_focus_kb, LV_EVENT_FOCUSED, NULL);
+            lv_obj_add_event_cb(ui_pwd_area, ta_focus_kb, LV_EVENT_DEFOCUSED, NULL);
+            lv_obj_add_event_cb(ui_pwd_area, ta_focus_kb, LV_EVENT_READY, NULL);
+            lv_obj_add_event_cb(ui_pwd_area, ta_focus_kb, LV_EVENT_CANCEL, NULL);
+        }
+
+        /* 键盘默认收起。不设的话一进页面就占掉下面半屏。 */
+        if (ui_pwd_kb != NULL)
+        {
+            lv_obj_add_flag(ui_pwd_kb, LV_OBJ_FLAG_HIDDEN);
+        }
+
+        /* 清掉设计器里的 "Item 1/2/3" 占位行，等扫描结果来了再填。
+         * 先塞一条提示，否则开机看到的是个空心白框，不知道能干嘛。 */
+        if (ui_ap_list != NULL)
+        {
+            /* ★★ 这两行是治"整屏卡死"的关键，别删。
+             *
+             * 现象：串口刷 `lv_draw_buf_create_ex: No memory: 294x7, cf:16,
+             *       stride:1176, 8232Byte`，然后屏幕定住不刷新。
+             * 294 正好是列表宽度，7 是滚动条粗细 —— 这是【列表的水平滚动条】。
+             *
+             * LVGL 9 画半透明滚动条时要开一层 ARGB8888 图层缓冲：
+             *   294 × 7 × 4B = 8232 字节，一次就要 8KB。
+             * 而对象池在 CCM 里只有 28KB（到 0x10010000 就结束了，加不了），
+             * 分不出来就每帧重试、每帧失败 → 画面永远出不来。
+             *
+             * 根治不是把池子调大，而是不要这个滚动条：
+             *   · 只留垂直滚动 —— 列表本来就不该左右滚
+             *   · 滚动条干脆不画 —— 没有半透明滚动条就没有 layer */
+            lv_obj_set_scroll_dir(ui_ap_list, LV_DIR_VER);
+            lv_obj_set_scrollbar_mode(ui_ap_list, LV_SCROLLBAR_MODE_OFF);
+
+            /* 圆角裁剪在 LVGL 9 里要额外开一层 mask 图层，同样从对象池里抠。
+             * 列表这种大控件只要有一条边露出圆角，就可能要好几 KB。
+             * 方角换来的是不再分配图层 —— 界面上几乎看不出来，值得。 */
+            lv_obj_set_style_radius(ui_ap_list, 0, LV_PART_MAIN);
+            lv_obj_set_style_clip_corner(ui_ap_list, false, LV_PART_MAIN);
+
+            lv_obj_clean(ui_ap_list);
+            lv_list_add_text(ui_ap_list, "\350\257\267\347\202\271\346\211\253\346\217\217"); /* 请点扫描 */
+        }
+
+        printf("[UI] func page: list=%p scan=%p lbl=%p pwd=%p kb=%p\r\n",
+               (void *)ui_ap_list, (void *)ui_scan_btn, (void *)ui_status_lbl,
+               (void *)ui_pwd_area, (void *)ui_pwd_kb);
+    }
+
     /* 顺带把温度 label 实际用的字体指针打出来：
      * font 应该等于 zh16，不相等说明样式继承断了（中文会显示成方块/空白）；
      * 两个都非 0 但屏幕上还是看不见字，那就是颜色问题，不是字体问题。 */
@@ -790,12 +966,137 @@ static void ui_bind_objects(void)
            (void *)&lv_font_font_zh_16);
 }
 
+/* ================= 功能页：扫描结果刷新 =================
+ * ESP 任务扫完会把 s_scan.version +1，这里只比对这一个 uint32，
+ * 变了才重建列表 —— 200ms 轮询的代价就是读一个数，不重建时不碰 LVGL 对象。
+ *
+ * ★ 为什么不在 ESP 扫完时直接改 list：lv_* 只能在 LVGL 任务里调，
+ *   ESP 任务碰了就是跨任务改对象，轻则花屏重则死机。
+ */
+static uint32_t s_scan_ver_seen;
+static uint8_t s_conn_seen = 0xFFu;
+
+static void ui_scan_rebuild(void)
+{
+    const esp_scan_result_t *r = ESP_GetScanResult();
+    uint8_t i;
+
+    if (ui_ap_list == NULL)
+    {
+        return;
+    }
+
+    /* 先清空：lv_obj_clean 只删子对象，list 本体留着 */
+    lv_obj_clean(ui_ap_list);
+
+    if (r->count == 0u)
+    {
+        /* 注意用字：字库是 336 字的子集，"没""找"都不在里面，
+         * 写成"没找到热点"会显示成方块。"无热点"三个字都有字形。 */
+        lv_list_add_text(ui_ap_list, "\346\227\240\347\203\255\347\202\271"); /* 无热点 */
+        return;
+    }
+
+    for (i = 0u; i < r->count; i++)
+    {
+        const esp_ap_info_t *ap = &r->ap[i];
+        const char *enc;
+        char text[64];
+        lv_obj_t *btn;
+
+        switch (ap->ecn)
+        {
+        case 0u:
+            enc = "OPEN";
+            break;
+        case 1u:
+            enc = "WEP";
+            break;
+        case 2u:
+        case 3u:
+        case 4u:
+            enc = "WPA2";
+            break;
+        default:
+            enc = "WPA3";
+            break;
+        }
+
+        /* 直接写 dBm，不画信号条：省得为了几个竖条再占一份字库/图形，
+         * 而且数字一眼就能比出强弱（-45 比 -72 强）。 */
+        (void)snprintf(text, sizeof(text), "%s  %s  %d", enc, ap->ssid, (int)ap->rssi);
+
+        btn = lv_list_add_button(ui_ap_list, NULL, text);
+        if (btn != NULL)
+        {
+            /* user_data 存【扫描表下标】而不是按钮序号：
+             * 排序和去重一变，按钮序号就和表对不上，会连到别人的热点。 */
+            lv_obj_add_event_cb(btn, ap_clicked, LV_EVENT_CLICKED,
+                                (void *)(uintptr_t)(uint32_t)i);
+        }
+    }
+
+    /* 每次重建列表后都报一次。这个数如果一路往下掉，就是有地方漏了。 */
+    ui_mem_report("after-scan");
+}
+
+static void ui_scan_timer_cb(lv_timer_t *timer)
+{
+    const esp_scan_result_t *r = ESP_GetScanResult();
+    lv_obj_t *lbl = APP_UI_StatusLabel();
+    uint8_t st;
+
+    (void)timer;
+
+    /* ① 有新的扫描结果 */
+    if (r->version != s_scan_ver_seen)
+    {
+        s_scan_ver_seen = r->version;
+        ui_scan_rebuild();
+
+        if (lbl != NULL)
+        {
+            lv_label_set_text_fmt(lbl, "\346\211\253\346\217\217\345\256\214\346\210\220 %u",
+                                  (unsigned)r->count); /* 扫描完成 N */
+        }
+        s_conn_seen = 0xFFu; /* 让下面的连接状态重新刷一次 */
+    }
+
+    /* ② 连接状态（连接要 20 秒，得有中间反馈） */
+    st = ESP_GetConnState();
+    if ((st != s_conn_seen) && (lbl != NULL))
+    {
+        s_conn_seen = st;
+
+        switch (st)
+        {
+        case (uint8_t)ESP_CONN_BUSY:
+            lv_label_set_text(lbl, "\350\277\236\346\216\245\344\270\255..."); /* 连接中... */
+            break;
+        case (uint8_t)ESP_CONN_OK:
+            lv_label_set_text_fmt(lbl, "\345\267\262\350\277\236\346\216\245 %s",
+                                  ESP_GetConnSsid()); /* 已连接 xxx */
+            break;
+        case (uint8_t)ESP_CONN_FAIL:
+            lv_label_set_text(lbl, "\350\277\236\346\216\245\345\244\261\350\264\245"); /* 连接失败 */
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 /* ---------------- 句柄导出 ---------------- */
 lv_obj_t *APP_UI_TempLabel(void) { return ui_temp_label; }
 lv_obj_t *APP_UI_HumiLabel(void) { return ui_humi_label; }
 lv_obj_t *APP_UI_LedSwitch(void) { return ui_led_switch; }
 lv_obj_t *APP_UI_SendArea(void)  { return ui_send_area;  }
 lv_obj_t *APP_UI_RecvArea(void)  { return ui_recv_area;  }
+lv_obj_t *APP_UI_ScanBtn(void)     { return ui_scan_btn;   }
+lv_obj_t *APP_UI_StatusLabel(void) { return ui_status_lbl; }
+lv_obj_t *APP_UI_ApList(void)      { return ui_ap_list;    }
+lv_obj_t *APP_UI_PwdArea(void)     { return ui_pwd_area;   }
+lv_obj_t *APP_UI_PwdKeyboard(void) { return ui_pwd_kb;     }
 
 /* 温湿度刷新（33ms ≈ 30fps）。label 仍显示 2 秒一次的实时值；
  * 折线图只在历史环版本变化时重画（1 分钟一个新点，来自 SD 分钟均值）。

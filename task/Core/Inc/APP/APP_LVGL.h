@@ -18,4 +18,11 @@ lv_obj_t *APP_UI_LedSwitch(void);   /* switch_49 总开关 */
 lv_obj_t *APP_UI_SendArea(void);    /* tab_60 的 text_area_63 —— 发送输入区 */
 lv_obj_t *APP_UI_RecvArea(void);    /* tab_60 的 text_area_70 —— 接收显示区 */
 
+/* 功能页（tab_82）：WiFi 热点选择 */
+lv_obj_t *APP_UI_ScanBtn(void);     /* button_95      扫描按钮 */
+lv_obj_t *APP_UI_StatusLabel(void); /* label_97       状态文字 */
+lv_obj_t *APP_UI_ApList(void);      /* list_94        热点列表 */
+lv_obj_t *APP_UI_PwdArea(void);     /* text_area_98   密码输入 */
+lv_obj_t *APP_UI_PwdKeyboard(void); /* keyboard_99    密码键盘（默认隐藏） */
+
 #endif

@@ -10,6 +10,7 @@
 #include "APP/APP_LVGL.h"
 #include "Communication/ESP12S.h"
 #include "Communication/ESP_NET_STATE.h" /* g_net：WiFi/TCP/MQTT/OTA 状态 */
+#include "Communication/WifiStore.h"   /* 卡上记住的热点，开机自连 */
 #include "Communication/W25Q16.h"
 #include "spi.h"
 #include "Utils/CRC32.h"
@@ -189,6 +190,31 @@ void task1(void *pvParameters)
             uint32_t n = SD_HistoryLoad(SD_HISTORY_CAP);
 
             printf("[SD] record.txt ready, history=%u\r\n", (unsigned)n);
+
+            /* ---------- WiFi 记忆：开机自连 ----------
+             * 必须放在 f_mount + SD_Init 之后：挂载前 f_open 一律 FR_NOT_READY。
+             * 读到就把 SSID/密码交给 ESP 任务，它连 WiFi 时优先用这份；
+             * 读不到（第一次开机 / 卡没插）就什么都不做，
+             * ESP 任务退回 wifi_config.h 里的编译期默认值。
+             *
+             * 用 static 局部变量：task1 栈不大，这两个缓冲共 98 字节，
+             * 而且只需要在这一段里活着。 */
+            {
+                static char s_wifi_ssid[ESP_SSID_MAX];
+                static char s_wifi_pwd[ESP_PWD_MAX];
+
+                if (WifiStore_Load(s_wifi_ssid, ESP_SSID_MAX,
+                                   s_wifi_pwd, ESP_PWD_MAX))
+                {
+                    ESP_SetSavedWifi(s_wifi_ssid, s_wifi_pwd);
+                    printf("[WIFI] saved net \"%s\", will auto-connect\r\n",
+                           s_wifi_ssid);
+                }
+                else
+                {
+                    printf("[WIFI] no saved net, use wifi_config.h default\r\n");
+                }
+            }
         }
         else
         {

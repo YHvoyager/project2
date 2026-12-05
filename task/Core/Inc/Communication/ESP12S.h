@@ -57,4 +57,55 @@ void ESP_SendData(const uint8_t *data, uint16_t len);
 /* 取走待显示的串口文本（LVGL 任务用） */
 uint16_t ESP_UiTake(char *dst, uint16_t max);
 
+/* ================= WiFi 热点扫描 / 切换 =================
+ * ★ 分工：UI 只投递"请求"，真正的 AT 事务全在 ESP 任务里做。
+ *   原因：AT+CWLAP 要 2~5 秒、AT+CWJAP 最长 20 秒，而且必须独占串口。
+ *   谁在 LVGL 任务里直接调，界面就冻这么久 —— 看起来就是死机。
+ * ========================================================= */
+
+#define ESP_AP_MAX 8   /* 最多显示几个热点（RAM 里就是 8×35 字节） */
+#define ESP_SSID_MAX 33 /* 32 + NUL，802.11 的硬上限 */
+#define ESP_PWD_MAX 65  /* 64 + NUL */
+
+typedef struct
+{
+    char ssid[ESP_SSID_MAX];
+    int8_t rssi;   /* dBm；-45 比 -72 强，排序按它从大到小 */
+    uint8_t ecn;   /* 0=开放 1=WEP 2=WPA 3=WPA2 4=WPA/WPA2 5+=企业级 */
+} esp_ap_info_t;
+
+typedef struct
+{
+    esp_ap_info_t ap[ESP_AP_MAX];
+    uint8_t count;     /* 本次扫到几个（≤ ESP_AP_MAX） */
+    uint8_t scanning;  /* 1 = 正在扫，UI 可以显示"扫描中" */
+    uint32_t version;  /* 每扫完一轮 +1。UI 比对这个值决定要不要重建列表 */
+} esp_scan_result_t;
+
+/* 连接状态（UI 拿它显示"连接中/已连接/失败"） */
+typedef enum
+{
+    ESP_CONN_IDLE = 0, /* 空闲，没在连 */
+    ESP_CONN_BUSY,     /* CWJAP 已发出，等结果 */
+    ESP_CONN_OK,       /* 连上了 */
+    ESP_CONN_FAIL      /* 失败（密码错 / 找不到 / 超时） */
+} esp_conn_state_t;
+
+/* 投递扫描请求，立刻返回 */
+void ESP_RequestScan(void);
+
+/* 投递连接请求，立刻返回。传 NULL 或空串表示开放网络 */
+void ESP_RequestConnect(const char *ssid, const char *pwd);
+
+/* 只读快照。ESP 任务会写，UI 只读 —— 单写者多读者，
+ * 字段都是字节/字数，撕裂不会造成错误（最坏是多显示一帧旧值）。 */
+const esp_scan_result_t *ESP_GetScanResult(void);
+
+uint8_t ESP_GetConnState(void);      /* esp_conn_state_t */
+const char *ESP_GetConnSsid(void);   /* 正在连/已连上的 SSID */
+
+/* 开机自连：由 task1 在 SD 挂载后调用，把卡上记住的热点交给 ESP 任务。
+ * 传 NULL 或空串 = 清除，退回 wifi_config.h 里的默认值。 */
+void ESP_SetSavedWifi(const char *ssid, const char *pwd);
+
 #endif

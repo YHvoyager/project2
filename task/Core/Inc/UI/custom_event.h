@@ -36,4 +36,16 @@ void Clear(lv_event_t *event);
 void Send(lv_event_t *event);
 /* anyui:preserve end Send */
 
+/* anyui:preserve begin ta_focus_kb */
+void ta_focus_kb(lv_event_t *event);
+/* anyui:preserve end ta_focus_kb */
+
+/* anyui:preserve begin ap_clicked */
+void ap_clicked(lv_event_t *event);
+/* anyui:preserve end ap_clicked */
+
+/* anyui:preserve begin scan_clicked */
+void scan_clicked(lv_event_t *event);
+/* anyui:preserve end scan_clicked */
+
 #endif
